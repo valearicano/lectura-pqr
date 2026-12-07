@@ -6,7 +6,10 @@ import { ExpedientesView } from './components/ExpedientesView';
 import { GruposSimilaresView } from './components/GruposSimilaresView';
 import { RevisionHumanaView } from './components/RevisionHumanaView';
 import { CategoriasView } from './components/CategoriasView';
+import { DocumentReaderView } from './components/documentReader/DocumentReaderView';
 import { inferTipoCasoSFC, recordRequiresHumanReview } from './services/classifierEngine';
+import { clusterRecords } from './services/similarityService';
+import { DocumentRecord } from './services/documentTypes';
 import { EnrichedPQRSRecord, SemanticGroup, TipoCasoSFC } from './types';
 
 function ensureTipoCasoOnRecords(items: EnrichedPQRSRecord[]): EnrichedPQRSRecord[] {
@@ -28,6 +31,7 @@ export default function App() {
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
   const [records, setRecords] = useState<EnrichedPQRSRecord[]>([]);
   const [groups, setGroups] = useState<SemanticGroup[]>([]);
+  const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
   const [selectedTipoCasoFilter, setSelectedTipoCasoFilter] = useState<TipoCasoSFC | 'TODOS'>('TODOS');
   const [notification, setNotification] = useState<{ message: string; type: 'success' | 'info' } | null>(null);
@@ -43,6 +47,29 @@ export default function App() {
     setGroups(newGroups);
     setHasUnsavedChanges(newRecords.length > 0);
     showNotification(`¡Procesamiento finalizado! Se cargaron y analizaron ${newRecords.length} expedientes.`);
+  };
+
+  // Called when DocumentReaderView classifies approved documents through IRIS's existing classifier
+  const handleDocumentsClassified = (newRecords: EnrichedPQRSRecord[], newGroups: SemanticGroup[]) => {
+    const normalizedNew = ensureTipoCasoOnRecords(newRecords);
+    setRecords(prev => {
+      if (prev.length === 0) {
+        setGroups(newGroups);
+        return normalizedNew;
+      }
+      const incomingById = new Map(normalizedNew.map(r => [r.id, r]));
+      const merged = [
+        ...prev.map(r => incomingById.get(r.id) ?? r),
+        ...normalizedNew.filter(r => !prev.some(p => p.id === r.id))
+      ];
+      const clustered = clusterRecords(merged, 0.78);
+      setGroups(clustered.groups);
+      return clustered.recordsWithGroups;
+    });
+    setHasUnsavedChanges(true);
+    showNotification(
+      `Se clasificaron ${normalizedNew.length} ${normalizedNew.length === 1 ? 'expediente' : 'expedientes'} desde Lector Documental con el motor de IRIS.`
+    );
   };
 
   // Update a single record (from Human Review or Detail Modal)
@@ -73,6 +100,7 @@ export default function App() {
         setCurrentTab={setCurrentTab}
         pendingReviewCount={pendingReviewCount}
         totalRecordsCount={records.length}
+        documentsCount={documents.length}
         showUnsavedWarning={records.length > 0 && hasUnsavedChanges}
       />
 
@@ -106,6 +134,17 @@ export default function App() {
           <UploadView
             hasExistingRecords={records.length > 0}
             onProcessingCompleted={handleProcessingCompleted}
+            onExcelDownloaded={handleExcelDownloaded}
+            onNavigate={(tab) => setCurrentTab(tab)}
+          />
+        )}
+
+        {currentTab === 'lector' && (
+          <DocumentReaderView
+            documents={documents}
+            setDocuments={setDocuments}
+            existingRecords={records}
+            onDocumentsClassified={handleDocumentsClassified}
             onExcelDownloaded={handleExcelDownloaded}
             onNavigate={(tab) => setCurrentTab(tab)}
           />

@@ -6,7 +6,8 @@ import {
   Layers,
   UserCheck,
   Tag,
-  AlertTriangle
+  AlertTriangle,
+  FileScan
 } from 'lucide-react';
 
 interface NavbarProps {
@@ -14,6 +15,7 @@ interface NavbarProps {
   setCurrentTab: (tab: string) => void;
   pendingReviewCount: number;
   totalRecordsCount: number;
+  documentsCount?: number;
   showUnsavedWarning: boolean;
 }
 
@@ -119,11 +121,13 @@ export const Navbar: React.FC<NavbarProps> = ({
   setCurrentTab,
   pendingReviewCount,
   totalRecordsCount,
+  documentsCount = 0,
   showUnsavedWarning
 }) => {
   const navItems = [
     { id: 'dashboard', label: 'Resumen', icon: LayoutDashboard },
     { id: 'upload', label: 'Cargar PQRS', icon: UploadCloud },
+    { id: 'lector', label: 'Lector Documental', icon: FileScan, badge: documentsCount > 0 ? documentsCount : undefined },
     { id: 'expedientes', label: 'Expedientes', icon: FolderKanban, badge: totalRecordsCount > 0 ? totalRecordsCount : undefined },
     { id: 'grupos', label: 'Grupos similares', icon: Layers },
     { id: 'revision', label: 'Revisión humana', icon: UserCheck, alertBadge: pendingReviewCount > 0 ? pendingReviewCount : undefined },

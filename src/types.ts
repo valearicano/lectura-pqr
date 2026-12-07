@@ -232,6 +232,8 @@ export interface EnrichedPQRSRecord extends PQRSRecord {
   grupo_id?: string;
   similitud_grupo?: number;
   embedding?: number[];
+  /** Internal document-reader traceability (not exported as extra Excel columns) */
+  trazabilidad_documental?: import('./services/documentTypes').DocumentTraceabilityMetadata;
 }
 
 export interface CategoryItem {

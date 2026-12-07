@@ -67,6 +67,14 @@ function loadSupabaseService() {
   return supabaseServicePromise;
 }
 
+let documentExtractionServicePromise: Promise<typeof import('./server/documentExtractionService')> | null = null;
+function loadDocumentExtractionService() {
+  if (!documentExtractionServicePromise) {
+    documentExtractionServicePromise = import('./server/documentExtractionService');
+  }
+  return documentExtractionServicePromise;
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
@@ -178,6 +186,46 @@ async function startServer() {
       res.status(500).json({
         error: 'Error al generar embeddings',
         details: error.message
+      });
+    }
+  });
+
+  // 4.5 Controlled Document Extraction Backup via Gemini API (Extraction ONLY, NEVER classification)
+  app.post('/api/extract-document', async (req, res) => {
+    try {
+      const { text, fileName, reason } = req.body ?? {};
+      if (typeof text !== 'string' || text.trim().length < 30) {
+        return res.status(400).json({
+          success: false,
+          error: 'Se requiere texto documental válido de al menos 30 caracteres.'
+        });
+      }
+      if (text.length > 120000) {
+        return res.status(413).json({
+          success: false,
+          error: 'El texto enviado supera el límite máximo permitido para extracción asistida.'
+        });
+      }
+
+      const safeFileName = typeof fileName === 'string' ? fileName.slice(0, 260) : 'documento';
+      const safeReason = typeof reason === 'string' ? reason.slice(0, 400) : 'Documento sin estructura clara';
+
+      const { extractDocumentFieldsWithGeminiBackup } = await loadDocumentExtractionService();
+      const extracted = await extractDocumentFieldsWithGeminiBackup(
+        text.trim(),
+        safeFileName,
+        safeReason
+      );
+
+      return res.json({ success: true, extracted });
+    } catch (error: any) {
+      const msg = String(error?.message || 'Error en extracción documental asistida');
+      console.error('Error en /api/extract-document:', error);
+      const status = msg.toLowerCase().includes('timeout') || msg.toLowerCase().includes('espera') ? 504 : 500;
+      return res.status(status).json({
+        success: false,
+        error: 'No fue posible completar el respaldo de extracción documental.',
+        details: msg
       });
     }
   });
