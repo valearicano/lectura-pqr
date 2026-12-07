@@ -154,6 +154,7 @@ for (const forb of forbiddenDuplicates) {
 }
 // Exact total columns: original non-dirty (NO_SS, CLIENTE) + 10 canonical = 12 columns
 assert.strictEqual(dirtyKeys.length, 12, `Se esperaban 12 columnas únicas, pero hay ${dirtyKeys.length}: ${dirtyKeys.join(', ')}`);
+assert(!('MOTIVO EN OTRAS' in exportRowDirty), 'No debe existir columna extra MOTIVO EN OTRAS');
 console.log('✔ Archivo con columnas antiguas limpiado con éxito: exactamente 1 versión de cada campo.');
 
 // 4. Test Propuesta de Respuesta rules (Section 5)

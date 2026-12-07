@@ -173,8 +173,9 @@ export interface PQRSAnalysis {
   propuesta_respuesta?: string;
   // Informational tags only (never alter classification or Excel export)
   etiquetas_informativas?: string[];
-  // Internal traceability for selective second-pass OTRAS validation (never exported to Excel)
+  // Internal traceability for selective second-pass OTRAS validation (not exported as extra Excel columns)
   origen_clasificacion?: OrigenClasificacion;
+  motivo_permanencia_otras?: string;
   segunda_validacion_otras?: SegundaValidacionOtrasInfo;
 
   // Classical & structured fields (compatible with all views)

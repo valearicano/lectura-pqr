@@ -274,6 +274,7 @@ runTest('Exportación Excel conserva exactamente las 10 columnas canónicas (inc
   assert.strictEqual(row['CATEGORIA PRINCIPAL'], 'PRODUCTOS');
   assert.strictEqual(row['SUBCATEGORIA IA'], 'CANCELACIÓN DE PRODUCTOS');
   assert.strictEqual(row['Tipo de caso'], 'Solicitud');
+  assert.ok(!('MOTIVO EN OTRAS' in row));
 });
 
 console.log(`\nResumen: ${passed} pasaron, ${failed} fallaron.`);

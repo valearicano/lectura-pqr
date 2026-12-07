@@ -303,8 +303,201 @@ export interface PQRClassificationResult {
   solicitud_cliente: string;
   evidencia_textual: string;
   propuesta_respuesta?: string;
+  motivo_permanencia_otras?: string;
   origen_clasificacion?: OrigenClasificacion;
   segunda_validacion_otras?: SegundaValidacionOtrasInfo;
+}
+
+const ATTACHMENT_FILLER_TOKENS = new Set([
+  'buenos', 'buenas', 'dias', 'tardes', 'noches', 'cordial', 'saludo', 'saludos',
+  'estimados', 'senores', 'por', 'favor', 'gracias', 'atentamente', 'hola',
+  'se', 'el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas', 'de', 'del',
+  'en', 'para', 'con', 'su', 'sus', 'mi', 'mis', 'y', 'o', 'a', 'al', 'que',
+  'este', 'esta', 'estos', 'estas', 'adjunto', 'adjunta', 'adjuntos', 'adjuntas',
+  'anexo', 'anexa', 'anexos', 'anexas', 'remito', 'remite', 'envio', 'envia',
+  'ver', 'revisar', 'revision', 'correo', 'email', 'mail', 'anterior', 'mensaje',
+  'soporte', 'soportes', 'documento', 'documentos', 'archivo', 'archivos',
+  'comprobante', 'comprobantes', 'segun', 'pdf', 'imagen', 'foto', 'pantallazo',
+  'captura', 'relacionado', 'correspondiente', 'informacion', 'caso', 'solicitud',
+  'tramite', 'radicado', 'respuesta', 'banco', 'aqui', 'aca', 'ahi', 'copia', 'anexado'
+]);
+
+const SUBSTANTIVE_BANKING_PATTERN =
+  /\b(pago|pague|pagos|abono|abone|cobro|cobros|cobraron|comision|interes|intereses|cuota|cuotas|fraude|reconozco|reconoce|desconozco|robo|robaron|hurto|suplant|clon|cancel|activ|bloque|desbloque|reposic|cupo|avance|diferid|redifer|extracto|paz|certificad|cdt|pse|gmf|4x1000|seguro|poliza|embargo|desembargo|transfer|cajero|clave|token|app|portal|actualiz|demora|saldo|movimiento|compra|comercio|datafono|revers|devolucion|reintegro|credito|leasing|libranza|hipotec|milla|latam|no\s+encuentro|antiguo|correspondencia)\b/i;
+
+/**
+ * Detects messages that only refer to an attachment, support file or previous email
+ * without stating any concrete product issue or banking request.
+ */
+export function isAttachmentWithoutContext(rawText: string): boolean {
+  const normalized = (rawText || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!normalized) return false;
+
+  const hasAttachmentCue =
+    /\badjunt[oa]s?\b/i.test(normalized) ||
+    /\banex[oa]s?\b/i.test(normalized) ||
+    /\bse\s+anexa\b/i.test(normalized) ||
+    /\bse\s+adjunta\b/i.test(normalized) ||
+    /\bver\s+correo\b/i.test(normalized) ||
+    /\bcorreo\s+anterior\b/i.test(normalized) ||
+    /\bremit[oe]\s+(el\s+|los\s+)?(soporte|documento|archivo|comprobante)/i.test(normalized) ||
+    /\benvi[oa]\s+(el\s+|los\s+)?(soporte|documento|archivo|comprobante)/i.test(normalized) ||
+    /\bsegun\s+(el\s+|la\s+)?(documento|archivo|correo|soporte|anexo)/i.test(normalized);
+
+  if (!hasAttachmentCue) return false;
+  if (SUBSTANTIVE_BANKING_PATTERN.test(normalized)) return false;
+
+  const tokens = normalized
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(t => t.length > 1 && !ATTACHMENT_FILLER_TOKENS.has(t));
+
+  return tokens.length <= 1;
+}
+
+/**
+ * Builds concrete, text-grounded OTRAS traceability fields without generic placeholders
+ * or invented facts, explicitly differentiating genuinely atypical requests from
+ * narratives that cannot be interpreted with certainty due to missing product/operation.
+ */
+export function buildConcreteOtrasReason(
+  rawText: string,
+  detectedProduct = 'NO ESPECIFICADO'
+): {
+  problema: string;
+  resumen: string;
+  motivo: string;
+  esNoInterpretable: boolean;
+  motivoRevision?: string;
+} {
+  const cleaned = String(rawText || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const normalized = cleaned
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  const excerpt =
+    cleaned.length > 140
+      ? `${cleaned.slice(0, 137).replace(/\s+\S*$/, '')}...`
+      : cleaned;
+  const shortExcerpt =
+    cleaned.length > 85
+      ? `${cleaned.slice(0, 82).replace(/\s+\S*$/, '')}...`
+      : cleaned;
+  const normalizedProduct = String(detectedProduct || '').trim().toUpperCase();
+  const noProductDetected =
+    !normalizedProduct ||
+    normalizedProduct === 'NO ESPECIFICADO' ||
+    normalizedProduct === 'NO IDENTIFICADO' ||
+    normalizedProduct === 'DESCONOCIDO' ||
+    normalizedProduct === 'NINGUNO' ||
+    normalizedProduct === 'N/A';
+
+  const prodSuffix = !noProductDetected
+    ? ` (producto mencionado: ${detectedProduct})`
+    : '';
+
+  const hasConcreteExternalTopic =
+    normalized.includes('patrocini') ||
+    normalized.includes('patrocinar') ||
+    normalized.includes('convenio') ||
+    normalized.includes('alianza') ||
+    normalized.includes('donacion') ||
+    normalized.includes('junta comunal') ||
+    normalized.includes('olimpiadas') ||
+    normalized.includes('festival') ||
+    normalized.includes('torneo') ||
+    normalized.includes('evento') ||
+    normalized.includes('colegio') ||
+    normalized.includes('universidad') ||
+    normalized.includes('fundacion') ||
+    normalized.includes('proveedor') ||
+    normalized.includes('licitacion') ||
+    normalized.includes('hoja de vida') ||
+    normalized.includes('vacante') ||
+    normalized.includes('empleo') ||
+    normalized.includes('pasantia') ||
+    normalized.includes('arrendamiento') ||
+    normalized.includes('publicidad');
+
+  const hasVagueUninterpretablePattern =
+    normalized.includes('inconveniente pendiente') ||
+    normalized.includes('no estoy de acuerdo con lo que me dijeron') ||
+    normalized.includes('revisando mi caso') ||
+    normalized.includes('revisen mi caso') ||
+    normalized.includes('revision de mi caso') ||
+    normalized.includes('necesito solucion urgente') ||
+    normalized.includes('necesito una solucion urgente') ||
+    normalized.includes('tengo un problema') ||
+    normalized.includes('tengo una situacion') ||
+    normalized.includes('ayuda con mi caso') ||
+    normalized.includes('necesito ayuda urgente') ||
+    normalized.includes('no me solucionaron') ||
+    normalized.includes('quiero saber que paso');
+
+  const VAGUE_STOPWORDS = new Set([
+    'de', 'la', 'el', 'en', 'y', 'a', 'los', 'las', 'del', 'se', 'por', 'con', 'para',
+    'un', 'una', 'que', 'es', 'mi', 'me', 'su', 'sus', 'no', 'al', 'lo', 'como', 'mas',
+    'pero', 'ya', 'si', 'fue', 'son', 'esta', 'este', 'esto', 'muy', 'sin', 'sobre',
+    'favor', 'porfavor', 'buenos', 'dias', 'buenas', 'tardes', 'noches', 'hola', 'cordial',
+    'saludo', 'solicito', 'comedidamente', 'colaboren', 'necesito', 'quiero', 'tengo',
+    'desde', 'hace', 'porque', 'cuando', 'donde', 'quien', 'caso', 'urgente', 'gracias',
+    'semana', 'pasada', 'ayer', 'hoy', 'solucion', 'revisar', 'revisando', 'ayuda',
+    'inconveniente', 'problema', 'situacion', 'pendiente', 'telefono', 'dijeron', 'acuerdo'
+  ]);
+  const substantiveTokens = normalized
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter(t => t.length > 2 && !VAGUE_STOPWORDS.has(t));
+
+  const esNoInterpretable =
+    noProductDetected &&
+    !hasConcreteExternalTopic &&
+    (hasVagueUninterpretablePattern || substantiveTokens.length < 3);
+
+  if (esNoInterpretable) {
+    const motivoRevision =
+      'No fue posible interpretar el expediente con certeza: el relato no precisa producto bancario, operación ni hecho concreto asignable al catálogo vigente.';
+    return {
+      esNoInterpretable: true,
+      problema:
+        'Caso no interpretable con certeza: falta identificar producto, hecho u operación concreta',
+      resumen: shortExcerpt
+        ? `Relato sin producto ni operación identificable: "${shortExcerpt}"`
+        : 'Relato sin producto ni operación identificable para asignar categoría.',
+      motivo: excerpt
+        ? `Caso no interpretable con certeza (sin producto ni operación concreta identificable en el relato); evidencia original conservada: "${excerpt}".`
+        : 'Caso no interpretable con certeza: no se identifica producto, hecho ni acción asignable al catálogo vigente.',
+      motivoRevision
+    };
+  }
+
+  const blockingElement = hasConcreteExternalTopic
+    ? 'corresponde a una gestión externa o institucional fuera del catálogo operativo bancario'
+    : `el hecho expuesto${prodSuffix} no corresponde a ninguna categoría ni subcategoría operativa del catálogo vigente`;
+
+  return {
+    esNoInterpretable: false,
+    problema: shortExcerpt
+      ? `Caso atípico fuera del catálogo bancario: ${shortExcerpt}`
+      : 'Caso atípico sin correspondencia en categorías operativas del catálogo vigente',
+    resumen: generateConciseSummary(
+      cleaned,
+      'OTRAS',
+      'CASOS ATÍPICOS',
+      detectedProduct,
+      shortExcerpt || 'Caso atípico fuera de las categorías operativas del catálogo vigente.'
+    ),
+    motivo: excerpt
+      ? `Caso genuinamente atípico: ${blockingElement}; el cliente expone: "${excerpt}".`
+      : `Caso genuinamente atípico: ${blockingElement}.`
+  };
 }
 
 export const ETIQUETA_MENCIONA_ITAU = 'Menciona Itaú';
@@ -327,11 +520,48 @@ export function getInformationalTags(descripcion?: string): string[] {
 
 /**
  * Detects whether the detailed description corresponds to an unapplied, unreflected,
- * pending, partial, rejected, delayed payment, transfer not credited or missing payment receipt.
+ * pending, partial, rejected, delayed, unexpectedly reversed payment, transfer to an obligation
+ * not credited, or missing payment receipt (strictly excluding commerce refunds, cashback,
+ * payroll non-deductions, and pure informational queries).
  */
 export function isPaymentUnappliedIssue(rawText: string): boolean {
   if (!rawText || rawText.trim().length === 0) return false;
   const lower = rawText.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+  // Explicit exclusions: commerce refunds/reversals, cashback, payroll deduction NOT performed, pure informational queries
+  const isExcludedFromUnappliedPayment =
+    lower.includes('devolucion de compra') ||
+    lower.includes('reversion de compra') ||
+    lower.includes('reembolso') ||
+    lower.includes('cashback') ||
+    lower.includes('no me descontaron') ||
+    lower.includes('no me realizaron el descuento') ||
+    lower.includes('no se realizo el descuento') ||
+    lower.includes('descuento no realizado') ||
+    lower.includes('no se desconto') ||
+    lower.includes('canales disponibles para pagar') ||
+    lower.includes('canales para pagar') ||
+    lower.includes('donde puedo pagar') ||
+    lower.includes('como puedo pagar') ||
+    lower.includes('valor del pago minimo');
+
+  if (isExcludedFromUnappliedPayment) {
+    return false;
+  }
+
+  // Exclude recurring amortization complaints ("todo mi pago se va a intereses / hábito de pago")
+  const isHabitoAmortizacion =
+    lower.includes('todo mi pago se esta yendo a intereses') ||
+    lower.includes('todo se va a intereses') ||
+    lower.includes('todo se aplica a intereses') ||
+    lower.includes('habito de pago') ||
+    lower.includes('distribucion de mis cuotas') ||
+    lower.includes('estoy pagando y debo lo mismo') ||
+    lower.includes('pago mensualmente pero la deuda sigue igual');
+
+  if (isHabitoAmortizacion) {
+    return false;
+  }
 
   // 1. Where are my payments / where is the payment
   if (
@@ -356,6 +586,10 @@ export function isPaymentUnappliedIssue(rawText: string): boolean {
     lower.includes('abono') ||
     lower.includes('abonos') ||
     lower.includes('abone') ||
+    lower.includes('prepago') ||
+    lower.includes('canon') ||
+    lower.includes('canones') ||
+    lower.includes('cuota') ||
     lower.includes('transferencia') ||
     lower.includes('transferi') ||
     lower.includes('consignacion') ||
@@ -374,20 +608,41 @@ export function isPaymentUnappliedIssue(rawText: string): boolean {
     lower.includes('no veo los pagos') ||
     lower.includes('no veo reflejado') ||
     lower.includes('no se ve reflejado') ||
+    lower.includes('no se ve reflejada') ||
     lower.includes('no esta reflejado') ||
+    lower.includes('no esta reflejada') ||
     lower.includes('no se refleja') ||
+    lower.includes('no se reflejo') ||
     lower.includes('sin reflejar') ||
     lower.includes('pendiente de reflejar') ||
     lower.includes('no aparece reflejado') ||
+    lower.includes('no aparece reflejada') ||
     lower.includes('no aparece el pago') ||
     lower.includes('no aparecen los pagos') ||
     lower.includes('no aparece en el saldo') ||
     lower.includes('no aparece en mi tarjeta') ||
     lower.includes('no aparece en la tarjeta') ||
+    lower.includes('no aparece en el credito') ||
+    lower.includes('no aparece en la obligacion') ||
+    lower.includes('no aparece en mi obligacion') ||
     lower.includes('no aparece en el cupo') ||
     lower.includes('no aparece abonada') ||
     lower.includes('no aparece abonado') ||
     lower.includes('no aparece abonadas') ||
+    lower.includes('no aparece acreditado') ||
+    lower.includes('no aparece acreditada') ||
+    lower.includes('no ha sido acreditado') ||
+    lower.includes('no ha sido acreditada') ||
+    lower.includes('no fue acreditado') ||
+    lower.includes('no fue acreditada') ||
+    lower.includes('no se acredito') ||
+    lower.includes('no fue reconocido') ||
+    lower.includes('no fue reconocida') ||
+    lower.includes('no fueron reconocidos') ||
+    lower.includes('no fue tenido en cuenta') ||
+    lower.includes('no fue tenida en cuenta') ||
+    lower.includes('no fue considerado') ||
+    lower.includes('no fue considerada') ||
     lower.includes('no ha ingresado') ||
     lower.includes('no ingresa el pago') ||
     lower.includes('aun no aparece') ||
@@ -403,6 +658,14 @@ export function isPaymentUnappliedIssue(rawText: string): boolean {
   const hasNotApplied =
     lower.includes('no se ha aplicado') ||
     lower.includes('no ha sido aplicado') ||
+    lower.includes('no ha sido aplicada') ||
+    lower.includes('no fue aplicado') ||
+    lower.includes('no fue aplicada') ||
+    lower.includes('no se aplico') ||
+    lower.includes('no aparece aplicado') ||
+    lower.includes('no aparece aplicada') ||
+    lower.includes('no esta aplicado') ||
+    lower.includes('no esta aplicada') ||
     lower.includes('no aplicado') ||
     lower.includes('no aplicada') ||
     lower.includes('sin aplicar') ||
@@ -420,6 +683,67 @@ export function isPaymentUnappliedIssue(rawText: string): boolean {
     lower.includes('aplicar pago');
 
   if (hasPaymentWord && hasNotApplied) {
+    return true;
+  }
+
+  // 3b. Partial payment application / difference between amount paid and amount applied
+  const hasPartialOrDifference =
+    lower.includes('solo aplicaron') ||
+    lower.includes('unicamente aplicaron') ||
+    lower.includes('solo se aplico') ||
+    lower.includes('unicamente se aplico') ||
+    lower.includes('aplicado parcialmente') ||
+    lower.includes('aplicada parcialmente') ||
+    lower.includes('aplicaron un valor menor') ||
+    lower.includes('aplicaron menos') ||
+    lower.includes('diferencia entre el valor pagado') ||
+    lower.includes('falta la diferencia') ||
+    lower.includes('aplicar la diferencia') ||
+    (lower.includes('diferencia') && (lower.includes('sin aplicar') || lower.includes('solo aplicaron') || lower.includes('unicamente aplicaron')));
+
+  if (hasPaymentWord && hasPartialOrDifference) {
+    return true;
+  }
+
+  // 3c. Specific payment/debit performed that does NOT reduce the balance
+  const hasConcretePaymentAction =
+    lower.includes('pague') ||
+    lower.includes('realice un pago') ||
+    lower.includes('realice el pago') ||
+    lower.includes('hice un pago') ||
+    lower.includes('hice un abono') ||
+    lower.includes('realice un abono') ||
+    lower.includes('debitaron') ||
+    lower.includes('debitado') ||
+    lower.includes('descontaron') ||
+    lower.includes('descuento de nomina') ||
+    lower.includes('pago anticipado') ||
+    lower.includes('transferi') ||
+    lower.includes('consigne');
+
+  const hasBalanceNotReduced =
+    lower.includes('no disminuye el saldo') ||
+    lower.includes('saldo de la obligacion no disminuye') ||
+    lower.includes('no reduce el saldo') ||
+    lower.includes('no bajo el saldo') ||
+    lower.includes('no disminuyo el saldo') ||
+    lower.includes('saldo sigue igual');
+
+  if (hasConcretePaymentAction && hasBalanceNotReduced) {
+    return true;
+  }
+
+  // 3d. Unexpectedly reversed payment (state J: PAGO REVERSADO without customer requesting reversal)
+  const hasUnexpectedPaymentReversal =
+    lower.includes('pago fue reversado') ||
+    lower.includes('abono fue reversado') ||
+    lower.includes('me reversaron el pago') ||
+    lower.includes('me reversaron el abono') ||
+    lower.includes('aparece reversado') ||
+    lower.includes('aparecio reversado') ||
+    (lower.includes('pago reversado') && !lower.includes('solicito reversar'));
+
+  if (hasUnexpectedPaymentReversal) {
     return true;
   }
 
@@ -455,14 +779,16 @@ export function isPaymentUnappliedIssue(rawText: string): boolean {
   }
 
   // 6. Discounted/debited from account but not reflected or applied to card/obligation
-  // "Me descontaron el dinero, pero no se refleja en mi tarjeta"
-  // "El pago aparece debitado de mi cuenta, pero no aplicado a la obligación"
   if (
     (lower.includes('descontaron') || lower.includes('descuento') || lower.includes('debitado') || lower.includes('debitaron') || lower.includes('devitado')) &&
     (lower.includes('no se refleja') ||
      lower.includes('no aparece') ||
      lower.includes('no aplicado') ||
      lower.includes('no aplicada') ||
+     lower.includes('no fue aplicado') ||
+     lower.includes('no fue aplicada') ||
+     lower.includes('no ha sido aplicado') ||
+     lower.includes('no ha sido acreditado') ||
      lower.includes('sin aplicar') ||
      lower.includes('pendiente') ||
      lower.includes('a la obligacion'))
@@ -470,7 +796,7 @@ export function isPaymentUnappliedIssue(rawText: string): boolean {
     return true;
   }
 
-  // 7. Partial / duplicated / multiple payments: "Solo aparece uno de los dos pagos que realicé", "dos pagos", "2 pagos"
+  // 7. Partial / duplicated / multiple payments
   if (
     lower.includes('solo aparece uno de los') ||
     lower.includes('solo uno de los dos') ||
@@ -509,6 +835,288 @@ export function isPaymentUnappliedIssue(rawText: string): boolean {
   return false;
 }
 
+export type PaymentState =
+  | 'PAGO REALIZADO'
+  | 'PAGO DEBITADO'
+  | 'PAGO RECIBIDO'
+  | 'PAGO REGISTRADO'
+  | 'PAGO APLICADO'
+  | 'PAGO NO APLICADO'
+  | 'PAGO PARCIALMENTE APLICADO'
+  | 'PAGO MAL APLICADO'
+  | 'PAGO DUPLICADO'
+  | 'PAGO REVERSADO'
+  | 'DESCUENTO NÓMINA NO REALIZADO'
+  | 'NO ESPECIFICADO';
+
+export interface PaymentContextAnalysis {
+  estadoPago: PaymentState;
+  canal: string;
+  fechas: string[];
+  valores: string[];
+  entidadOrigen?: string;
+  referencia?: string;
+  cus?: string;
+  ultimosDigitos?: string;
+  cantidadMovimientos: number;
+  esPagoParcial: boolean;
+  esPagoMalAplicado: boolean;
+  esPagoDuplicado: boolean;
+  esPagoReversadoInesperado: boolean;
+  esDescuentoNominaNoRealizado: boolean;
+  esConsultaInformativaPago: boolean;
+  esReversionOperacionAmbigua: boolean;
+  evidenciaPago: string;
+}
+
+/**
+ * Structured payment analyzer implementing PRODUCTO -> MOVIMIENTO -> NOVEDAD -> SOLICITUD.
+ * Strictly grounded in text evidence: never sums multiple amounts, never assumes a debited
+ * or payroll-deducted payment was received/applied, and never invents bank validations.
+ */
+export function analyzePaymentContext(
+  rawText: string,
+  submotivo = '',
+  detectedProduct = 'NO ESPECIFICADO'
+): PaymentContextAnalysis {
+  const clean = String(rawText || '').replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const lower = clean.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const full = `${lower} ${(submotivo || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')}`.trim();
+
+  // Extract dates verbatim (never merge multiple dates)
+  const fechaMatches = new Set<string>();
+  const numericDateRx = /\b\d{1,2}[\/-]\d{1,2}(?:[\/-]\d{2,4})?\b/g;
+  const textDateRx = /\b\d{1,2}\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre)(?:\s+de\s+\d{4})?\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = numericDateRx.exec(clean)) !== null) fechaMatches.add(m[0]);
+  while ((m = textDateRx.exec(clean)) !== null) fechaMatches.add(m[0]);
+  const fechas = Array.from(fechaMatches);
+
+  // Extract amounts verbatim (never sum multiple amounts!)
+  const valorMatches = new Set<string>();
+  const moneyRx = /\$\s?\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\$\s?\d+(?:[.,]\d{1,2})?|\b\d{1,3}(?:\.\d{3})+\s*(?:pesos|cop)\b/gi;
+  while ((m = moneyRx.exec(clean)) !== null) valorMatches.add(m[0].replace(/\s+/g, ' ').trim());
+  const valores = Array.from(valorMatches);
+
+  // Detect channel
+  let canal = 'No especificado';
+  if (/\bpse\b/i.test(lower)) canal = 'PSE';
+  else if (lower.includes('debito automatico') || lower.includes('domiciliacion')) canal = 'Débito automático';
+  else if (lower.includes('descuento de nomina') || lower.includes('por nomina') || lower.includes('en mi nomina') || lower.includes('de mi nomina')) canal = 'Descuento de nómina';
+  else if (lower.includes('corresponsal')) canal = 'Corresponsal bancario';
+  else if (lower.includes('aplicacion movil') || lower.includes('app movil') || /\bapp\b/.test(lower)) canal = 'Aplicación móvil';
+  else if (lower.includes('portal web') || lower.includes('banca virtual') || lower.includes('sucursal virtual')) canal = 'Portal web';
+  else if (lower.includes('oficina') || lower.includes('sucursal')) canal = 'Oficina';
+  else if (lower.includes('transferencia interbancaria')) canal = 'Transferencia interbancaria';
+  else if (lower.includes('otra entidad') || lower.includes('otro banco')) canal = 'Transferencia desde otra entidad';
+  else if (lower.includes('cuenta de ahorros') || lower.includes('cta ahorros')) canal = 'Débito desde cuenta de ahorros';
+  else if (lower.includes('cuenta corriente')) canal = 'Débito desde cuenta corriente';
+  else if (lower.includes('transferencia') || lower.includes('transferi')) canal = 'Transferencia';
+
+  // Detect origin financial entity if explicitly named
+  const entityMap: Array<[RegExp, string]> = [
+    [/\bbancolombia\b/i, 'Bancolombia'],
+    [/\bdavivienda\b/i, 'Davivienda'],
+    [/\bbbva\b/i, 'BBVA'],
+    [/\bnequi\b/i, 'Nequi'],
+    [/\bdaviplata\b/i, 'Daviplata'],
+    [/\bbanco\s+de\s+occidente\b/i, 'Banco de Occidente'],
+    [/\bav\s*villas\b/i, 'AV Villas'],
+    [/\bbanco\s+popular\b/i, 'Banco Popular'],
+    [/\bscotiabank|colpatria\b/i, 'Scotiabank Colpatria'],
+    [/\bbanco\s+agrario\b/i, 'Banco Agrario'],
+    [/\bitau\b/i, 'Itaú'],
+    [/\blulo\b/i, 'Lulo Bank'],
+    [/\bnu\b|\bnubank\b/i, 'Nu']
+  ];
+  let entidadOrigen: string | undefined;
+  for (const [rx, name] of entityMap) {
+    if (rx.test(lower)) {
+      entidadOrigen = name;
+      break;
+    }
+  }
+
+  // Extract CUS, reference, or last 4 digits of obligation/card if explicitly present
+  const cusMatch = clean.match(/\bcus[\s:#-]*([a-z0-9-]{4,24})/i);
+  const cus = cusMatch ? cusMatch[1] : undefined;
+  const refMatch = clean.match(/\b(?:referencia|ref\.?|comprobante|radicado)[\s:#-]*([a-z0-9-]{4,24})/i);
+  const referencia = refMatch ? refMatch[1] : undefined;
+  const digitsMatch = clean.match(/(?:terminad[oa]\s+en|obligaci[oó]n|tarjeta(?:\s+de\s+cr[eé]dito)?(?:\s+visa|\s+mastercard)?|cr[eé]dito(?:\s+de\s+\w+)?)\s*(?:no\.?|n[úu]mero|#)?\s*(\d{4,10})\b/i);
+  const ultimosDigitos = digitsMatch ? digitsMatch[1] : undefined;
+
+  // Detect special payment states
+  const esDescuentoNominaNoRealizado =
+    (lower.includes('no me realizaron el descuento') ||
+      lower.includes('no me descontaron') ||
+      lower.includes('no se realizo el descuento') ||
+      lower.includes('descuento no realizado') ||
+      lower.includes('no se desconto')) &&
+    (lower.includes('nomina') || lower.includes('libranza'));
+
+  const esPagoReversadoInesperado =
+    (lower.includes('pago fue reversado') ||
+      lower.includes('abono fue reversado') ||
+      lower.includes('me reversaron el pago') ||
+      lower.includes('me reversaron el abono') ||
+      lower.includes('aparece reversado') ||
+      lower.includes('aparecio reversado') ||
+      lower.includes('pago reversado')) &&
+    !lower.includes('solicito reversar') &&
+    !lower.includes('solicito la reversion');
+
+  const esPagoParcial =
+    lower.includes('solo aplicaron') ||
+    lower.includes('unicamente aplicaron') ||
+    lower.includes('solo se aplico') ||
+    lower.includes('unicamente se aplico') ||
+    lower.includes('aplicado parcialmente') ||
+    lower.includes('aplicada parcialmente') ||
+    lower.includes('pago parcial') ||
+    lower.includes('falta la diferencia') ||
+    lower.includes('aplicar la diferencia') ||
+    lower.includes('diferencia entre el valor pagado') ||
+    lower.includes('solo aparece uno de los');
+
+  const esPagoMalAplicado =
+    lower.includes('aplicado a otra tarjeta') ||
+    lower.includes('aplicado a otra obligacion') ||
+    lower.includes('aplicado a otro credito') ||
+    lower.includes('aplicado a otro producto') ||
+    lower.includes('aplicado incorrectamente') ||
+    lower.includes('aplicaron incorrectamente') ||
+    lower.includes('mal aplicado') ||
+    lower.includes('aplicacion incorrecta') ||
+    lower.includes('abono mal aplicado');
+
+  const esPagoDuplicado =
+    lower.includes('pago duplicado') ||
+    lower.includes('doble pago') ||
+    lower.includes('debitaron dos veces') ||
+    lower.includes('cobraron dos veces el pago') ||
+    lower.includes('descuento duplicado') ||
+    lower.includes('cobrado dos veces') ||
+    lower.includes('debito duplicado del pago');
+
+  const esConsultaInformativaPago =
+    !esPagoParcial &&
+    !esPagoMalAplicado &&
+    !esPagoDuplicado &&
+    !esPagoReversadoInesperado &&
+    !isPaymentUnappliedIssue(rawText) &&
+    (lower.includes('canales disponibles para pagar') ||
+      lower.includes('canales para pagar') ||
+      lower.includes('donde puedo pagar') ||
+      lower.includes('como puedo pagar') ||
+      lower.includes('valor del pago minimo') ||
+      (lower.includes('fecha limite de pago') &&
+        (lower.includes('consultar') || lower.includes('informacion') || lower.includes('cual es') || lower.includes('quisiera'))));
+
+  const esReversionOperacionAmbigua =
+    (lower.includes('reversar una operacion') ||
+      lower.includes('reversion de una operacion') ||
+      lower.includes('reversar la operacion') ||
+      lower.includes('reversar un movimiento') ||
+      lower.includes('reversar una transaccion')) &&
+    !lower.includes('pago') &&
+    !lower.includes('pague') &&
+    !lower.includes('abono') &&
+    !lower.includes('compra') &&
+    !lower.includes('comercio') &&
+    !lower.includes('establecimiento') &&
+    !lower.includes('datafono') &&
+    !lower.includes('no reconozco') &&
+    !lower.includes('no autorice') &&
+    !lower.includes('fraude') &&
+    !lower.includes('suplant');
+
+  let estadoPago: PaymentState = 'NO ESPECIFICADO';
+  if (esDescuentoNominaNoRealizado) estadoPago = 'DESCUENTO NÓMINA NO REALIZADO';
+  else if (esPagoReversadoInesperado) estadoPago = 'PAGO REVERSADO';
+  else if (esPagoDuplicado) estadoPago = 'PAGO DUPLICADO';
+  else if (esPagoMalAplicado) estadoPago = 'PAGO MAL APLICADO';
+  else if (esPagoParcial) estadoPago = 'PAGO PARCIALMENTE APLICADO';
+  else if (
+    lower.includes('no aplicado') ||
+    lower.includes('no aplicada') ||
+    lower.includes('no fue aplicado') ||
+    lower.includes('no fue aplicada') ||
+    lower.includes('no ha sido aplicado') ||
+    lower.includes('no se ha aplicado') ||
+    lower.includes('no aparece aplicado') ||
+    lower.includes('no aparece aplicada') ||
+    lower.includes('no aparece acreditado') ||
+    lower.includes('no aparece acreditada') ||
+    lower.includes('no fue reconocido') ||
+    lower.includes('no se refleja') ||
+    lower.includes('no se ve reflejado') ||
+    lower.includes('no veo reflejado') ||
+    lower.includes('no disminuye el saldo') ||
+    lower.includes('no reduce el saldo')
+  ) {
+    estadoPago = 'PAGO NO APLICADO';
+  } else if (lower.includes('debitado') || lower.includes('debitaron') || lower.includes('descontaron')) {
+    estadoPago = 'PAGO DEBITADO';
+  } else if (lower.includes('aparece registrado') || lower.includes('aparecio registrado')) {
+    estadoPago = 'PAGO REGISTRADO';
+  } else if (lower.includes('recibido')) {
+    estadoPago = 'PAGO RECIBIDO';
+  } else if (lower.includes('ya aplicado') || lower.includes('aplicado correctamente')) {
+    estadoPago = 'PAGO APLICADO';
+  } else if (
+    lower.includes('pague') ||
+    lower.includes('realice un pago') ||
+    lower.includes('realice el pago') ||
+    lower.includes('hice un pago') ||
+    lower.includes('efectue un pago') ||
+    lower.includes('abono')
+  ) {
+    estadoPago = 'PAGO REALIZADO';
+  }
+
+  const cantidadMovimientos = Math.max(
+    fechas.length >= 2 || valores.length >= 2 || /\b(dos|2|tres|3|varios|multiples)\s+pagos\b/i.test(lower) ? 2 : 1,
+    1
+  );
+
+  // Extract focused evidence fragment proving the payment and the novelty
+  const sentences = clean.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const evidenceSentence =
+    sentences.find(s => {
+      const sl = s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      return (
+        (sl.includes('pago') || sl.includes('pague') || sl.includes('abono') || sl.includes('descuento') || sl.includes('debit') || sl.includes('canon') || sl.includes('transfer')) &&
+        (sl.includes('no ') || sl.includes('solo ') || sl.includes('unicamente') || sl.includes('duplicad') || sl.includes('dos veces') || sl.includes('otra ') || sl.includes('reversad') || sl.includes('pendiente') || sl.includes('diferencia') || sl.includes('incorrect'))
+      );
+    }) || clean;
+
+  const evidenciaPago =
+    evidenceSentence.length > 180 ? `${evidenceSentence.slice(0, 177).replace(/\s+\S*$/, '')}...` : evidenceSentence;
+
+  void full;
+  void detectedProduct;
+
+  return {
+    estadoPago,
+    canal,
+    fechas,
+    valores,
+    entidadOrigen,
+    referencia,
+    cus,
+    ultimosDigitos,
+    cantidadMovimientos,
+    esPagoParcial,
+    esPagoMalAplicado,
+    esPagoDuplicado,
+    esPagoReversadoInesperado,
+    esDescuentoNominaNoRealizado,
+    esConsultaInformativaPago,
+    esReversionOperacionAmbigua,
+    evidenciaPago
+  };
+}
+
 /**
  * Trims text strictly to a maximum number of words.
  */
@@ -522,6 +1130,378 @@ function truncateWords(text: string, maxWords = 20): string {
  * Identifies the banking product involved in the ticket based on text evidence
  * prioritizing DESC_DETALLADA, with submotivo and producto as context.
  */
+export interface AnalisisProductoTarjetaCartera {
+  tieneTarjeta: boolean;
+  tieneCartera: boolean;
+  esTarjeta: boolean;
+  esCartera: boolean;
+  esAmbiguo: boolean;
+}
+
+const CARD_SIGNAL_PATTERNS: RegExp[] = [
+  /\btarjetas?\s+(de\s+)?credito\b/i,
+  /\btc\b/i,
+  /\btdc\b/i,
+  /\bt\.c\.(?=\s|$|[,;:.!?])/i,
+  /\bt\/c\b/i,
+  /\bplasticos?\b/i,
+  /\bpago\s+minimo\b/i,
+  /extracto\s+de\s+(la\s+|mi\s+)?tarjeta\b/i,
+  /\bavances?\b/i,
+  /cupo\s+de\s+(la\s+|mi\s+)?tarjeta\b/i,
+  /\bvisa\b/i,
+  /\bmastercard\b/i,
+  /\bamex\b/i,
+  /\bamerican\s+express\b/i,
+  /\bdiners\b/i,
+  /\bdatafonos?\b/i,
+  /\bcomercios?\b/i,
+  /compras?\s+en\s+(un\s+|el\s+)?(comercio|establecimiento)\b/i,
+  /compras?\s+con\s+(mi\s+|la\s+)?tarjeta\b/i
+];
+
+const CARTERA_SIGNAL_PATTERNS: RegExp[] = [
+  /\blibranzas?\b/i,
+  /\bleasing\b/i,
+  /\bvivienda\b/i,
+  /\bhipotecari[oa]s?\b/i,
+  /\bvehiculos?\b/i,
+  /\blibre\s+inversion\b/i,
+  /\bprestamos?\b/i,
+  /\bmicrocreditos?\b/i,
+  /\b(frech|fresh|french|fresch)\b/i,
+  /\bcartera\b/i,
+  /\bplan\s+de\s+pagos?\b/i,
+  /\bamortizacion(es)?\b/i,
+  /\bobligacion(es)?\s+crediticia(s)?\b/i
+];
+
+function stripForCardAndCarteraChecks(raw: string): string {
+  return (raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function hasCardSignalInFragment(fragment: string): boolean {
+  if (!fragment) return false;
+  // Ignore multi-product background phrasing like "tanto de tarjetas como de depósitos"
+  const cleanedBg = fragment
+    .replace(/tanto\s+de\s+tarjetas\s+como/g, ' ')
+    .replace(/productos\s+como\s+tarjetas/g, ' ');
+
+  if (CARD_SIGNAL_PATTERNS.some(rx => rx.test(cleanedBg))) {
+    return true;
+  }
+
+  // "tarjeta" sin la palabra "débito"
+  const withoutDebitCard = cleanedBg.replace(/\btarjetas?\s+(de\s+)?debito\b/g, ' ');
+  return /\btarjetas?\b/i.test(withoutDebitCard);
+}
+
+function hasCarteraSignalInFragment(fragment: string): boolean {
+  if (!fragment) return false;
+  if (CARTERA_SIGNAL_PATTERNS.some(rx => rx.test(fragment))) {
+    return true;
+  }
+  // "crédito" sin la palabra "tarjeta" (ni TC/TDC/franquicia de tarjeta) al lado
+  const withoutCardCredit = fragment
+    .replace(/\b(?:tarjetas?|tc|tdc)(?:\s+(?:visa|mastercard|amex|diners))?(?:\s+de)?\s+credito\b/g, ' ')
+    .replace(/\b(?:cupo|linea)\s+de\s+credito\s+de\s+(?:mi|la)\s+tarjeta\b/g, ' ');
+
+  if (!/\bcreditos?\b/i.test(withoutCardCredit)) {
+    return false;
+  }
+
+  // Si el mismo fragmento ya tiene señal fuerte de tarjeta (Visa/Mastercard/Amex/Diners/TC/tarjeta)
+  // y la palabra "crédito" no introduce un producto de cartera aparte ("mi crédito", "un crédito", "crédito de ..."),
+  // no tratar "crédito" suelto como cartera.
+  if (hasCardSignalInFragment(fragment)) {
+    const hasDistinctLoanPhrase =
+      /\b(mi|un|el|del|este|ese|otro)\s+credito\b/i.test(withoutCardCredit) ||
+      /\bcredito\s+(de|rotativo|personal|ordinario|comercial|educativo|bancario)\b/i.test(withoutCardCredit);
+    return hasDistinctLoanPhrase;
+  }
+
+  return true;
+}
+
+function hasActionOrProblemSignal(clause: string): boolean {
+  return (
+    /\b(solicito|pido|requiero|necesito|quiero|deseo|reclamo|exijo|favor|reporto)\b/i.test(clause) ||
+    /\b(revers\w*|devolv\w*|devuelv\w*|devolucion|reintegro|anular|deshacer|reaplicar|reaplicacion)\b/i.test(clause) ||
+    /\b(cobro\s+doble|doble\s+cobro|cobro\s+duplicado|pago\s+doble|doble\s+pago|pago\s+duplicado|dos\s+veces|duplicad[oa])\b/i.test(clause) ||
+    /\b(no\s+se\s+ve\s+reflejado|no\s+veo\s+reflejado|no\s+se\s+refleja|no\s+aparece|no\s+aplicado|mal\s+aplicado|fue\s+en|ocurrio\s+en|paso\s+en|presenta|cambio\s+de\s+fecha|aumento|subio|incremento|cancelar|bloquear|inconformidad|problema|inconveniente|error)\b/i.test(clause)
+  );
+}
+
+/**
+ * Shared REGLA A analyzer: distinguishes TARJETA DE CRÉDITO vs CRÉDITOS / CARTERA.
+ * - Señales de tarjeta y ninguna de cartera -> TARJETA (nunca CARTERA).
+ * - Señales de ambas -> decide por el producto sobre el que se pide la acción;
+ *   si no se puede determinar, marca esAmbiguo = true (Revisión humana).
+ */
+export function analizarProductoTarjetaVsCartera(
+  texto: string,
+  submotivo?: string,
+  producto?: string
+): AnalisisProductoTarjetaCartera {
+  const normTexto = stripForCardAndCarteraChecks(texto);
+  const normSub = stripForCardAndCarteraChecks(submotivo || '');
+  const normProd = stripForCardAndCarteraChecks(producto || '');
+  const fullText = `${normTexto} ${normSub}`.trim();
+
+  const productoEsTC =
+    normProd === 'tarjeta de credito' ||
+    normProd === 'tarjeta credito' ||
+    normProd === 'tc' ||
+    normProd === 'tdc' ||
+    /\btarjetas?\s+(de\s+)?credito\b/i.test(normProd);
+
+  const productoEsCartera =
+    hasCarteraSignalInFragment(normProd) && !productoEsTC;
+
+  const textoTieneTarjeta = hasCardSignalInFragment(fullText);
+  const textoTieneCartera = hasCarteraSignalInFragment(fullText);
+
+  const tieneTarjeta = textoTieneTarjeta || productoEsTC;
+  const tieneCartera = textoTieneCartera || productoEsCartera;
+
+  // Case 1: Only card signals -> TARJETA (never CARTERA)
+  if (tieneTarjeta && !tieneCartera) {
+    return {
+      tieneTarjeta: true,
+      tieneCartera: false,
+      esTarjeta: true,
+      esCartera: false,
+      esAmbiguo: false
+    };
+  }
+
+  // Case 2: Only cartera signals -> CARTERA
+  if (!tieneTarjeta && tieneCartera) {
+    return {
+      tieneTarjeta: false,
+      tieneCartera: true,
+      esTarjeta: false,
+      esCartera: true,
+      esAmbiguo: false
+    };
+  }
+
+  // Case 3: Neither signal
+  if (!tieneTarjeta && !tieneCartera) {
+    return {
+      tieneTarjeta: false,
+      tieneCartera: false,
+      esTarjeta: false,
+      esCartera: false,
+      esAmbiguo: false
+    };
+  }
+
+  // Case 4: BOTH signals present -> resolve by the product on which the action/problem is requested
+  // First, if the customer text itself mentions ONLY one side (and the other only came from metadata `producto`), trust the text
+  if (textoTieneTarjeta && !textoTieneCartera) {
+    return { tieneTarjeta: true, tieneCartera: true, esTarjeta: true, esCartera: false, esAmbiguo: false };
+  }
+  if (!textoTieneTarjeta && textoTieneCartera) {
+    return { tieneTarjeta: true, tieneCartera: true, esTarjeta: false, esCartera: true, esAmbiguo: false };
+  }
+
+  // Both appear inside the text -> inspect clauses around the problem/action
+  const primaryClauses = normTexto
+    .split(/[.;!?]+/)
+    .map(c => c.trim())
+    .filter(Boolean);
+
+  const expandedClauses = primaryClauses.length > 1
+    ? primaryClauses
+    : normTexto
+        .split(/\b(?:pero|sin embargo|porque|ya que|aunque|donde)\b|,/i)
+        .map(c => c.trim())
+        .filter(Boolean);
+
+  let cardActionScore = 0;
+  let carteraActionScore = 0;
+
+  for (const clause of expandedClauses) {
+    const cCard = hasCardSignalInFragment(clause);
+    const cCartera = hasCarteraSignalInFragment(clause);
+    const isAction = hasActionOrProblemSignal(clause);
+
+    if (isAction) {
+      if (cCard && !cCartera) cardActionScore += 2;
+      else if (cCartera && !cCard) carteraActionScore += 2;
+    }
+  }
+
+  if (cardActionScore > carteraActionScore) {
+    return { tieneTarjeta: true, tieneCartera: true, esTarjeta: true, esCartera: false, esAmbiguo: false };
+  }
+  if (carteraActionScore > cardActionScore) {
+    return { tieneTarjeta: true, tieneCartera: true, esTarjeta: false, esCartera: true, esAmbiguo: false };
+  }
+
+  // Still tied -> genuinely ambiguous between Tarjeta de Crédito and Cartera -> Revisión humana
+  return {
+    tieneTarjeta: true,
+    tieneCartera: true,
+    esTarjeta: false,
+    esCartera: false,
+    esAmbiguo: true
+  };
+}
+
+/**
+ * Shared REGLA A guard: returns true when the case belongs to TARJETA DE CRÉDITO (TC)
+ * and therefore must NEVER be classified as CRÉDITOS / CARTERA.
+ */
+export function esTarjetaCredito(
+  texto: string,
+  submotivo?: string,
+  producto?: string
+): boolean {
+  return analizarProductoTarjetaVsCartera(texto, submotivo, producto).esTarjeta;
+}
+
+/**
+ * Shared REGLA B guard for CRÉDITOS / CARTERA > REVERSIÓN.
+ * Assigned ONLY when ALL THREE conditions are met:
+ * 1) Product is cartera (crédito, leasing, libranza, vivienda, vehículo, libre inversión u otro préstamo; NEVER tarjeta de crédito).
+ * 2) A payment, abono, debit, charge or payroll deduction already exists on that obligation (NOT unapplied, tracking, transfer, reliquidation, history).
+ * 3) Customer expressly asks to reverse, annul, return or undo that payment so the money returns to their account or becomes available.
+ */
+export function cumpleReglaBReversionCartera(
+  texto: string,
+  submotivo?: string,
+  producto?: string
+): boolean {
+  const lower = stripForCardAndCarteraChecks(texto);
+  const subLower = stripForCardAndCarteraChecks(submotivo || '');
+  const full = `${lower} ${subLower}`.trim();
+
+  // Condition 1: Cartera product (NEVER credit card, NEVER ambiguous)
+  const prodAnalisis = analizarProductoTarjetaVsCartera(texto, submotivo, producto);
+  if (prodAnalisis.esTarjeta || prodAnalisis.esAmbiguo) {
+    return false;
+  }
+
+  const tieneObligacionCartera =
+    prodAnalisis.esCartera ||
+    prodAnalisis.tieneCartera ||
+    /\bobligacion(es)?\b/i.test(full);
+
+  if (!tieneObligacionCartera) {
+    return false;
+  }
+
+  // Exclusions from REGLA B (NO es REVERSIÓN)
+  const esExcluidoDeReversion =
+    full.includes('cuota de manejo') ||
+    full.includes('cuotas de manejo') ||
+    full.includes('no aparece aplicado') ||
+    full.includes('no aparece aplicada') ||
+    full.includes('no aparece reflejado') ||
+    full.includes('no aparece reflejada') ||
+    full.includes('no se ha aplicado') ||
+    full.includes('no ha sido aplicado') ||
+    full.includes('no ha sido aplicada') ||
+    full.includes('no fue aplicado') ||
+    full.includes('no fue aplicada') ||
+    full.includes('no fue reconocido') ||
+    full.includes('no fue reconocida') ||
+    full.includes('no aparece acreditado') ||
+    full.includes('no aparece acreditada') ||
+    full.includes('no se ve reflejado') ||
+    full.includes('no veo reflejado') ||
+    full.includes('no se refleja') ||
+    full.includes('no aplicado') ||
+    full.includes('no aplicada') ||
+    full.includes('sin aplicar') ||
+    full.includes('sin reflejar') ||
+    full.includes('pendiente de aplicar') ||
+    full.includes('pendiente de aplicacion') ||
+    full.includes('pendiente de reflejar') ||
+    full.includes('no aparece el pago') ||
+    full.includes('no ha ingresado') ||
+    full.includes('no me han aplicado') ||
+    full.includes('pago fue reversado') ||
+    full.includes('abono fue reversado') ||
+    full.includes('me reversaron el pago') ||
+    full.includes('me reversaron el abono') ||
+    full.includes('aparece reversado') ||
+    full.includes('aparecio reversado') ||
+    full.includes('rastrear') ||
+    full.includes('rastreo') ||
+    full.includes('donde quedo aplicado') ||
+    full.includes('donde quedo el pago') ||
+    full.includes('saber donde quedo') ||
+    full.includes('validar donde quedo') ||
+    full.includes('verificar donde quedo') ||
+    full.includes('ubicar el pago') ||
+    full.includes('trasladar el pago') ||
+    full.includes('trasladar un pago') ||
+    full.includes('traslado de pago') ||
+    full.includes('entre obligaciones') ||
+    full.includes('reaplicar') ||
+    full.includes('reaplicacion') ||
+    full.includes('corregir la aplicacion') ||
+    full.includes('corregir aplicacion') ||
+    full.includes('reliquidacion') ||
+    full.includes('reliquidar') ||
+    full.includes('aclaracion de saldo') ||
+    full.includes('aclarar saldo') ||
+    full.includes('aclarar el saldo') ||
+    full.includes('ajuste de saldo') ||
+    full.includes('ajustar el saldo') ||
+    full.includes('historico de pago') ||
+    full.includes('historial de pago') ||
+    full.includes('certificacion de pago') ||
+    full.includes('certificado de pago') ||
+    full.includes('relacion de pagos');
+
+  if (esExcluidoDeReversion) {
+    return false;
+  }
+
+  // Condition 2: Already exists a payment, abono, debit, charge or payroll deduction on the obligation
+  const existePagoOAbonoODebito =
+    /\bpago(s)?\b/i.test(lower) ||
+    /\bpague\b/i.test(lower) ||
+    /\bpagado(s)?\b/i.test(lower) ||
+    /\babono(s)?\b/i.test(lower) ||
+    /\babone\b/i.test(lower) ||
+    /\babonado(s)?\b/i.test(lower) ||
+    /\bdebit(o|os|aron|ado|ada|e)\b/i.test(lower) ||
+    /\bdescont(o|aron|ado|ada)\b/i.test(lower) ||
+    /\bdescuento(s)?\b/i.test(lower) ||
+    /\bcobro\s+(doble|duplicado|indebido)\b/i.test(lower) ||
+    /\bdoble\s+cobro\b/i.test(lower) ||
+    /\bme\s+cobraron\b/i.test(lower);
+
+  if (!existePagoOAbonoODebito) {
+    return false;
+  }
+
+  // Condition 3: Customer EXPRESSLY asks to reverse, annul, return or undo that payment
+  // (Notice: bare "reversión", "devolución", "reintegro", "pago doble", "pago duplicado",
+  // "pago fue reversado", "cobro doble", "cuota dos veces", "mínimo vital" NEVER suffice alone!)
+  const pideExpresamenteReversarODevolver =
+    /\brevers(ar|arlo|arla|arlos|arlas|en|e)\b/i.test(lower) ||
+    /\bsea\s+reversad[oa]\b/i.test(lower) ||
+    /\b(solicito|pido|requiero|necesito|quiero|deseo|exijo|favor|proceder\s+con)\b[^.;!?]{0,40}\b(reversion|devolucion|reintegro)\b/i.test(lower) ||
+    /\b(anular|deshacer)\s+(el\s+|un\s+|ese\s+|este\s+|mi\s+)?(pago|abono|debito|cobro|descuento)\b/i.test(lower) ||
+    /\b(devolver|devuelvan|devuelva|devuelvame|reintegr(ar|en|e)|retorn(ar|en|e))\b/i.test(lower) ||
+    /\b(vuelva|regrese|retorne)\s+(a\s+mi\s+cuenta|el\s+dinero|los\s+recursos)\b/i.test(lower);
+
+  return pideExpresamenteReversionCheck(pideExpresamenteReversarODevolver);
+}
+
+function pideExpresamenteReversionCheck(flag: boolean): boolean {
+  return flag;
+}
+
 export function detectProduct(
   desc: string,
   submotivo?: string,
@@ -563,67 +1543,27 @@ export function detectProduct(
     return 'CDT';
   }
 
-  const isBackgroundMultiProductCards =
-    fullText.includes('tanto de tarjetas como') ||
-    fullText.includes('productos como tarjetas');
+  // Explicit Debit Card check (never confuse "tarjeta débito" with credit card)
+  const isPureDebitCard =
+    (fullText.includes('tarjeta debito') || fullText.includes('tarjeta de debito')) &&
+    !fullText.includes('tarjeta de credito') &&
+    !fullText.includes('tarjeta credito') &&
+    !/\btc\b/i.test(fullText) &&
+    !/\btdc\b/i.test(fullText);
 
-  if (
-    !isBackgroundMultiProductCards &&
-    (fullText.includes('tarjeta de credito') ||
-      fullText.includes('tarjeta credito') ||
-      fullText.includes('tarjetas de credito') ||
-      fullText.includes('tarjetas credito') ||
-      /\btdc\b/i.test(fullText) ||
-      /\btc\b/i.test(fullText) ||
-      /\bt\.c\.?/i.test(fullText) ||
-      /\bt\/c\b/i.test(fullText) ||
-      fullText.includes('tarjeta visa') ||
-      fullText.includes('tarjeta mastercard') ||
-      fullText.includes('tarjeta amex') ||
-      fullText.includes('tarjeta american express') ||
-      fullText.includes('tarjeta lifemiles') ||
-      fullText.includes('cupo de la tarjeta') ||
-      fullText.includes('cupo de mi tarjeta') ||
-      fullText.includes('cupo de tarjeta') ||
-      fullText.includes('pago de tarjeta') ||
-      fullText.includes('pago de mi tarjeta') ||
-      fullText.includes('pago de la tarjeta') ||
-      fullText.includes('pago a mi tarjeta') ||
-      fullText.includes('pago a la tarjeta') ||
-      fullText.includes('pago realizado a mi tarjeta') ||
-      fullText.includes('pago realizado a la tarjeta') ||
-      fullText.includes('compras con tarjeta') ||
-      fullText.includes('compra con tarjeta') ||
-      fullText.includes('deuda de tarjeta') ||
-      fullText.includes('deuda de mi tarjeta') ||
-      fullText.includes('deuda de la tarjeta') ||
-      fullText.includes('aumento de cupo') ||
-      fullText.includes('compra diferida') ||
-      fullText.includes('diferir compra') ||
-      fullText.includes('extracto de la tarjeta') ||
-      fullText.includes('extracto de mi tarjeta') ||
-      fullText.includes('extracto de tarjeta') ||
-      (fullText.includes('tarjeta') && (fullText.includes('cupo') || fullText.includes('diferid') || fullText.includes('avance'))))
-  ) {
-    return 'TARJETA DE CRÉDITO';
-  }
-
-  if (fullText.includes('tarjeta debito') || fullText.includes('tarjeta débito')) {
+  if (isPureDebitCard) {
     return 'TARJETA DÉBITO';
   }
 
-  if (!isBackgroundMultiProductCards && (fullText.includes('tarjeta') || fullText.includes('plastico'))) {
+  // REGLA A product disambiguation: if action target resolves to TARJETA DE CRÉDITO, return it;
+  // if action target resolves to CARTERA (when both card and cartera appear), skip card branches below.
+  const tcCartera = analizarProductoTarjetaVsCartera(desc, submotivo, productoOriginal);
+  if (tcCartera.esTarjeta) {
     return 'TARJETA DE CRÉDITO';
   }
 
-  if (fullText.includes('cuenta de ahorros') || fullText.includes('cta ahorros') || fullText.includes('cuenta ahorros')) {
-    return 'CUENTA DE AHORROS';
-  }
-
-  if (fullText.includes('cuenta corriente') || /\bcta(\.|\s)+corriente/i.test(fullText)) {
-    return 'CUENTA CORRIENTE';
-  }
-
+  // Destination credit/cartera products take precedence over source account mentions
+  // (e.g. "pago de crédito de vivienda debitado desde cuenta de ahorros" -> CRÉDITO DE VIVIENDA)
   if (fullText.includes('vivienda') || fullText.includes('hipotecari') || fullText.includes('frech') || fullText.includes('fresh') || fullText.includes('french')) {
     return 'CRÉDITO DE VIVIENDA';
   }
@@ -640,7 +1580,7 @@ export function detectProduct(
     return 'CRÉDITO ROTATIVO';
   }
 
-  if (fullText.includes('vehiculo') || fullText.includes('vehículo') || fullText.includes('automotriz') || fullText.includes('auto')) {
+  if (fullText.includes('vehiculo') || fullText.includes('vehículo') || fullText.includes('automotriz') || /\bauto\b/.test(fullText)) {
     return 'CRÉDITO DE VEHÍCULO';
   }
 
@@ -648,7 +1588,19 @@ export function detectProduct(
     return 'CRÉDITO DE CONSUMO';
   }
 
-  if (fullText.includes('libranza') || fullText.includes('nomina') || fullText.includes('descuento de nomina')) {
+  if (fullText.includes('libranza') || fullText.includes('descuento de nomina')) {
+    return 'LIBRANZA';
+  }
+
+  if (fullText.includes('cuenta de ahorros') || fullText.includes('cta ahorros') || fullText.includes('cuenta ahorros')) {
+    return 'CUENTA DE AHORROS';
+  }
+
+  if (fullText.includes('cuenta corriente') || /\bcta(\.|\s)+corriente/i.test(fullText)) {
+    return 'CUENTA CORRIENTE';
+  }
+
+  if (fullText.includes('nomina')) {
     return 'LIBRANZA';
   }
 
@@ -895,29 +1847,32 @@ export function normalizeCategoryName(raw: string): { categoria_principal: strin
   }
 
   // 11. CRÉDITOS / CARTERA (y CARTERA / CRÉDITOS)
+  // REGLA A: aplica la guarda de tarjeta de crédito antes de asignar cualquier subcategoría de CARTERA
   if (
-    clean === 'CARTERA / CREDITOS' ||
-    clean === 'CREDITOS / CARTERA' ||
-    (clean.includes('CREDITO') && !clean.includes('TARJETA DE CREDITO') && !clean.includes('TARJETA CREDITO')) ||
-    clean.includes('CARTERA') ||
-    clean.includes('PRESTAMO') ||
-    clean.includes('LIBRANZA') ||
-    clean.includes('LEASING') ||
-    clean.includes('VIVIENDA') ||
-    clean.includes('PLAN DE PAGO') ||
-    clean.includes('AMORTIZAC') ||
-    clean.includes('CUOTA DE CREDITO') ||
-    clean.includes('CUOTAS DE CREDITO') ||
-    clean.includes('FRECH') ||
-    clean.includes('FRESH') ||
-    clean.includes('FRENCH') ||
-    clean.includes('FRESCH') ||
-    clean.includes('ENDOSO') ||
-    clean.includes('REAPLICAC') ||
-    clean.includes('HABITO DE PAGO') ||
-    clean.includes('HISTORICO DE PAGO') ||
-    clean.includes('TITULAR') ||
-    clean.includes('CAMBIO DE FECHA')
+    !esTarjetaCredito(raw) &&
+    !analizarProductoTarjetaVsCartera(raw).esAmbiguo &&
+    (clean === 'CARTERA / CREDITOS' ||
+      clean === 'CREDITOS / CARTERA' ||
+      (clean.includes('CREDITO') && !clean.includes('TARJETA DE CREDITO') && !clean.includes('TARJETA CREDITO')) ||
+      clean.includes('CARTERA') ||
+      clean.includes('PRESTAMO') ||
+      clean.includes('LIBRANZA') ||
+      clean.includes('LEASING') ||
+      clean.includes('VIVIENDA') ||
+      clean.includes('PLAN DE PAGO') ||
+      clean.includes('AMORTIZAC') ||
+      clean.includes('CUOTA DE CREDITO') ||
+      clean.includes('CUOTAS DE CREDITO') ||
+      clean.includes('FRECH') ||
+      clean.includes('FRESH') ||
+      clean.includes('FRENCH') ||
+      clean.includes('FRESCH') ||
+      clean.includes('ENDOSO') ||
+      clean.includes('REAPLICAC') ||
+      clean.includes('HABITO DE PAGO') ||
+      clean.includes('HISTORICO DE PAGO') ||
+      clean.includes('TITULAR') ||
+      clean.includes('CAMBIO DE FECHA'))
   ) {
     if (clean.includes('FRECH') || clean.includes('FRESH') || clean.includes('FRENCH') || clean.includes('FRESCH') || clean.includes('SUBSIDIO DE VIVIENDA')) {
       return { categoria_principal: 'CRÉDITOS / CARTERA', subcategoria: 'FRECH' };
@@ -940,7 +1895,16 @@ export function normalizeCategoryName(raw: string): { categoria_principal: strin
     if (clean.includes('CAMBIO DE FECHA') || clean.includes('FECHA DE PAGO') || clean.includes('FECHA DE VENCIMIENTO')) {
       return { categoria_principal: 'CRÉDITOS / CARTERA', subcategoria: 'CAMBIO DE FECHA' };
     }
-    if (clean.includes('REVERSION') || clean.includes('PAGO DOBLE') || clean.includes('MINIMO VITAL')) {
+    // REGLA B: nunca asignar REVERSIÓN solo por 'PAGO DOBLE' o 'MINIMO VITAL'
+    if (
+      clean.includes('REVERSION') &&
+      (clean.includes('CREDITOS / CARTERA') ||
+        clean.includes('CARTERA / CREDITOS') ||
+        clean.includes('PAGO') ||
+        clean.includes('ABONO') ||
+        clean.includes('DEBITO') ||
+        clean.includes('DEVOLUC'))
+    ) {
       return { categoria_principal: 'CRÉDITOS / CARTERA', subcategoria: 'REVERSIÓN' };
     }
     if (clean.includes('AUMENTO DE CUOTA') || clean.includes('INCREMENTO DE CUOTA') || clean.includes('CUOTA SUBIO') || clean.includes('PAGO MAS')) {
@@ -951,6 +1915,9 @@ export function normalizeCategoryName(raw: string): { categoria_principal: strin
     }
     if (clean.includes('REFINANC') || clean.includes('ACUERDO') || clean.includes('ALIVIO')) {
       return { categoria_principal: 'CRÉDITOS / CARTERA', subcategoria: 'REFINANCIACIÓN Y ACUERDOS' };
+    }
+    if (clean.includes('ESTADO DE OBLIGACION') || clean.includes('SALDO') || clean.includes('RELIQUIDAC')) {
+      return { categoria_principal: 'CRÉDITOS / CARTERA', subcategoria: 'ESTADO DE OBLIGACIÓN / SALDOS' };
     }
     return { categoria_principal: 'CRÉDITOS / CARTERA', subcategoria: 'PLAN DE PAGOS' };
   }
@@ -1016,20 +1983,35 @@ export function normalizeCategoryName(raw: string): { categoria_principal: strin
     return { categoria_principal: 'CANALES DIGITALES', subcategoria: 'BANCA MÓVIL Y VIRTUAL' };
   }
 
-  // 14. TARJETAS (Detailed subcategories)
+  // 14. TARJETAS (Detailed subcategories + destinos REGLA A para pagos/comisiones de tarjeta)
   if (clean.includes('CUPO') || clean.includes('AVANCE') || clean.includes('SOBRECUPO')) {
     return { categoria_principal: 'TARJETAS', subcategoria: 'CUPO Y AVANCES' };
   }
   if (clean.includes('DIFERID') || clean.includes('FINANCIACION') || clean.includes('REDIFER')) {
     return { categoria_principal: 'TARJETAS', subcategoria: 'DIFERIDOS Y FINANCIACIÓN' };
   }
-  if (clean.includes('DEVOLUCION') || clean.includes('COMERCIO') || clean.includes('DATAFONO')) {
+  if (clean.includes('COMERCIO') || clean.includes('DATAFONO') || (clean.includes('COMPRA') && clean.includes('DEVOLUCION'))) {
+    return { categoria_principal: 'TARJETAS', subcategoria: 'COMPRAS Y DEVOLUCIONES' };
+  }
+  if (clean.includes('DEBITO AUTOMATICO') || clean.includes('DOMICILIAC')) {
+    return { categoria_principal: 'PAGOS / ABONOS', subcategoria: 'DÉBITOS AUTOMÁTICOS' };
+  }
+  if (esTarjetaCredito(raw) && (clean.includes('PAGO') || clean.includes('ABONO'))) {
+    return { categoria_principal: 'PAGOS / ABONOS', subcategoria: 'APLICACIÓN DE PAGO' };
+  }
+  if (esTarjetaCredito(raw) && (clean.includes('INTERES') || clean.includes('COMISION') || clean.includes('TARIFA'))) {
+    if (clean.includes('INTERES')) {
+      return { categoria_principal: 'COMISIONES Y COBROS', subcategoria: 'INTERESES' };
+    }
+    return { categoria_principal: 'COMISIONES Y COBROS', subcategoria: 'COMISIONES Y TARIFAS' };
+  }
+  if (clean.includes('DEVOLUCION')) {
     return { categoria_principal: 'TARJETAS', subcategoria: 'COMPRAS Y DEVOLUCIONES' };
   }
   if (clean.includes('MILLA') || clean.includes('PUNTO') || clean.includes('LEALTAD') || clean.includes('CASHBACK') || clean.includes('LIFEMILES')) {
     return { categoria_principal: 'TARJETAS', subcategoria: 'MILLAS Y PROGRAMAS DE LEALTAD' };
   }
-  if (clean.includes('TARJETA') || clean.includes('PLASTICO')) {
+  if (clean.includes('TARJETA') || clean.includes('PLASTICO') || esTarjetaCredito(raw)) {
     return { categoria_principal: 'TARJETAS', subcategoria: 'PLÁSTICO Y BLOQUEO' };
   }
 
@@ -2652,152 +3634,28 @@ export function detectCancelacionProductoOTarjeta(
  * - ESTADO DE OBLIGACIÓN / SALDOS
  */
 /**
- * Priority Product Guard: Identifies when the primary product in the PQR is TARJETA DE CRÉDITO (TC).
- * Protects credit card cases from being misclassified into CRÉDITOS / CARTERA (especially REVERSIÓN),
- * even when mentioning pagos, abonos, saldos, reversión, devolución, reintegro, intereses o cobros.
+ * Backwards-compatible alias delegating to shared esTarjetaCredito (REGLA A).
  */
 export function isCreditCardPrimaryContext(
   text: string,
   submotivo?: string,
   detectedProduct?: string
 ): boolean {
-  const lower = (text || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  const subLower = (submotivo || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  const full = `${lower} ${subLower}`;
-
-  // Explicit cartera/loan products take precedence if clearly named
-  const hasExplicitLoan =
-    full.includes('credito de vivienda') ||
-    full.includes('credito hipotecario') ||
-    full.includes('hipotecari') ||
-    full.includes('vivienda') ||
-    full.includes('frech') ||
-    full.includes('fresh') ||
-    full.includes('french') ||
-    full.includes('fresch') ||
-    full.includes('leasing') ||
-    full.includes('libranza') ||
-    full.includes('libre inversion') ||
-    full.includes('credito de consumo') ||
-    full.includes('credito consumo') ||
-    full.includes('credito de vehiculo') ||
-    full.includes('credito vehiculo') ||
-    full.includes('credito automotriz') ||
-    full.includes('credito rotativo') ||
-    full.includes('prestamo') ||
-    full.includes('cartera') ||
-    full.includes('obligacion crediticia');
-
-  if (hasExplicitLoan) return false;
-
-  // Exclude background multi-product mentions or pure debit card mentions
-  const isBackgroundOrDebitCard =
-    full.includes('tanto de tarjetas como') ||
-    full.includes('productos como tarjetas') ||
-    (full.includes('tarjeta debito') && !full.includes('tarjeta de credito') && !full.includes('tarjeta credito'));
-
-  if (isBackgroundOrDebitCard) return false;
-
-  const hasExplicitTC =
-    full.includes('tarjeta de credito') ||
-    full.includes('tarjeta credito') ||
-    full.includes('tarjetas de credito') ||
-    full.includes('tarjetas credito') ||
-    /\btdc\b/i.test(full) ||
-    /\btc\b/i.test(full) ||
-    /\bt\.c\.?/i.test(full) ||
-    /\bt\/c\b/i.test(full) ||
-    full.includes('tarjeta visa') ||
-    full.includes('tarjeta mastercard') ||
-    full.includes('tarjeta amex') ||
-    full.includes('tarjeta american express') ||
-    full.includes('tarjeta lifemiles') ||
-    full.includes('cupo de tarjeta') ||
-    full.includes('cupo de mi tarjeta') ||
-    full.includes('cupo de la tarjeta') ||
-    full.includes('pago de tarjeta') ||
-    full.includes('pago de mi tarjeta') ||
-    full.includes('pago de la tarjeta') ||
-    full.includes('pago a mi tarjeta') ||
-    full.includes('pago a la tarjeta') ||
-    full.includes('pago realizado a mi tarjeta') ||
-    full.includes('pago realizado a la tarjeta') ||
-    full.includes('pague mi tarjeta') ||
-    full.includes('pague la tarjeta') ||
-    full.includes('compras con tarjeta') ||
-    full.includes('compra con tarjeta') ||
-    full.includes('compra con mi tarjeta') ||
-    full.includes('extracto de tarjeta') ||
-    full.includes('extracto de mi tarjeta') ||
-    full.includes('extracto de la tarjeta') ||
-    full.includes('deuda de tarjeta') ||
-    full.includes('deuda de mi tarjeta') ||
-    full.includes('deuda de la tarjeta') ||
-    full.includes('a mi tarjeta') ||
-    full.includes('en mi tarjeta') ||
-    full.includes('de mi tarjeta') ||
-    full.includes('mi tarjeta') ||
-    full.includes('a la tarjeta') ||
-    full.includes('en la tarjeta') ||
-    full.includes('de la tarjeta') ||
-    full.includes('la tarjeta') ||
-    /\btarjeta\b/.test(full);
-
-  if (hasExplicitTC) return true;
-
-  if (detectedProduct === 'TARJETA DE CRÉDITO') {
-    const withoutTC = full.replace(/tarjetas?\s+(de\s+)?credito/g, ' ');
-    if (!/\bcredito\b/.test(withoutTC) && !withoutTC.includes('obligacion')) {
-      return true;
-    }
-  }
-
-  return false;
+  return esTarjetaCredito(text, submotivo, detectedProduct);
 }
 
 /**
- * Checks whether the text expresses an explicit request to reverse, annul, or return
- * a payment/debit already applied to a cartera obligation (required for CRÉDITOS / CARTERA > REVERSIÓN).
+ * Backwards-compatible alias checking express reversion intent (Condition 3 of REGLA B).
  */
 export function hasExpressCarteraReversionRequest(rawText: string): boolean {
-  const full = (rawText || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const lower = stripForCardAndCarteraChecks(rawText);
   return (
-    full.includes('reversar') ||
-    full.includes('reversado') ||
-    full.includes('reversen') ||
-    full.includes('reversion') ||
-    full.includes('solicito reversion') ||
-    full.includes('anular el abono') ||
-    full.includes('anular abono') ||
-    full.includes('anular el pago') ||
-    full.includes('anular pago') ||
-    full.includes('deshacer el pago') ||
-    full.includes('deshacer el abono') ||
-    full.includes('vuelva a mi cuenta') ||
-    full.includes('regrese a mi cuenta') ||
-    full.includes('retornar el dinero') ||
-    full.includes('retornar los recursos') ||
-    full.includes('devolver el pago') ||
-    full.includes('devolver el abono') ||
-    full.includes('devolver un debito') ||
-    full.includes('devolver el dinero') ||
-    full.includes('devuelvan el dinero') ||
-    full.includes('devuelvan el valor') ||
-    full.includes('que me devuelvan') ||
-    full.includes('devolucion del pago') ||
-    full.includes('devolucion de pago') ||
-    full.includes('devolucion de un pago') ||
-    full.includes('devolucion del abono') ||
-    full.includes('devolucion de abono') ||
-    full.includes('devolucion de debito automatico') ||
-    full.includes('solicito devolucion') ||
-    full.includes('solicito la devolucion') ||
-    full.includes('solicito reintegro') ||
-    full.includes('solicito el reintegro') ||
-    full.includes('que reintegren') ||
-    full.includes('reintegro del pago') ||
-    full.includes('reintegro del dinero') ||
-    full.includes('reintegro de dinero')
+    /\brevers(ar|arlo|arla|arlos|arlas|en|e)\b/i.test(lower) ||
+    /\bsea\s+reversad[oa]\b/i.test(lower) ||
+    /\b(solicito|pido|requiero|necesito|quiero|deseo|exijo|favor|proceder\s+con)\b[^.;!?]{0,40}\b(reversion|devolucion|reintegro)\b/i.test(lower) ||
+    /\b(anular|deshacer)\s+(el\s+|un\s+|ese\s+|este\s+|mi\s+)?(pago|abono|debito|cobro|descuento)\b/i.test(lower) ||
+    /\b(devolver|devuelvan|devuelva|devuelvame|reintegr(ar|en|e)|retorn(ar|en|e))\b/i.test(lower) ||
+    /\b(vuelva|regrese|retorne)\s+(a\s+mi\s+cuenta|el\s+dinero|los\s+recursos)\b/i.test(lower)
   );
 }
 
@@ -2819,10 +3677,11 @@ export function detectCreditoCartera(
   const submotivoLower = (submotivo || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const full = `${lower} ${submotivoLower}`;
 
-  // PRIORITY PRODUCT PROTECTION RULE:
-  // If the primary product is TARJETA DE CRÉDITO (TC), NEVER classify under CRÉDITOS / CARTERA,
-  // even when mentioning pagos, abonos, saldos, reversión, devolución, reintegro, intereses o cobros.
-  if (isCreditCardPrimaryContext(text, submotivo, detectedProduct)) {
+  // REGLA A (aplicada al inicio, antes de evaluar cualquier subcategoría):
+  // - Si es Tarjeta de Crédito -> NUNCA puede ser CRÉDITOS / CARTERA.
+  // - Si hay señales de tarjeta y cartera sin poder determinar sobre cuál se pide la acción -> no entra a CARTERA (irá a Revisión humana).
+  const analisisProducto = analizarProductoTarjetaVsCartera(text, submotivo, detectedProduct);
+  if (esTarjetaCredito(text, submotivo, detectedProduct) || analisisProducto.esAmbiguo) {
     return { matches: false, subcategoria: '', intencion: '', problema: '', solicitud: '', resumen: '', evidencia: '', producto_detectado: '' };
   }
 
@@ -3012,51 +3871,50 @@ export function detectCreditoCartera(
     };
   }
 
-  // 4. REAPLICACIONES
-  const isReaplicacion =
+  // 4. REAPLICACIONES (solo cuando un pago/abono/descuento YA aplicado requiere cambio de imputación o traslado;
+  // si un abono a capital NO fue aplicado ni reconocido en el saldo -> corresponde a PAGOS / ABONOS > APLICACIÓN DE PAGO)
+  const hasExplicitReallocationRequest =
     full.includes('reaplicar') ||
     full.includes('reaplicacion') ||
     full.includes('reaplicaciones') ||
-    full.includes('reaplicar el pago') ||
-    full.includes('reaplicar mi cuota') ||
-    full.includes('reaplicar el abono') ||
-    full.includes('reaplicar al capital') ||
-    full.includes('reaplicar a capital') ||
-    full.includes('abono a capital') ||
-    full.includes('pago a capital') ||
-    full.includes('se aplique al capital') ||
-    full.includes('se aplique a capital') ||
-    full.includes('que el pago se aplique al capital') ||
-    full.includes('cambiar la aplicacion del pago') ||
-    full.includes('modificar la aplicacion del pago') ||
-    full.includes('ajustar la aplicacion de mi pago') ||
-    full.includes('reaplicar el pago al plazo') ||
-    full.includes('reaplicar a plazo') ||
-    full.includes('reduccion de la cuota mensual mediante reaplicacion') ||
-    full.includes('reaplicar para reducir cuota') ||
-    full.includes('reaplicar para reducir la cuota') ||
-    full.includes('reduccion de la cuota mensual') ||
-    full.includes('reaplicar a cobertura de cuota') ||
-    full.includes('cobertura de cuota') ||
-    full.includes('aplicacion a cobertura de cuota') ||
-    full.includes('debe aplicarse a otra cuota') ||
-    full.includes('cuota equivocada') ||
-    full.includes('imputacion del pago') ||
-    full.includes('imputacion de pago') ||
-    full.includes('corregir la aplicacion de mi abono') ||
-    full.includes('corregir la aplicacion del pago') ||
-    full.includes('corregir la aplicacion de un pago') ||
-    full.includes('corregir aplicacion del pago') ||
-    full.includes('corregir aplicacion de pago') ||
+    full.includes('cambiar la aplicacion') ||
+    full.includes('modificar la aplicacion') ||
+    full.includes('ajustar la aplicacion') ||
+    full.includes('corregir la aplicacion') ||
+    full.includes('corregir aplicacion') ||
     full.includes('trasladar el pago') ||
     full.includes('trasladar un pago') ||
-    full.includes('traslado de pago entre obligaciones') ||
+    full.includes('trasladarlo') ||
+    full.includes('traslado de pago') ||
     full.includes('mover el pago a otra obligacion') ||
-    ((full.includes('abono') || full.includes('pago')) &&
+    full.includes('aplicado a otra obligacion') ||
+    full.includes('aplicado incorrectamente') ||
+    full.includes('aplicaron incorrectamente') ||
+    full.includes('mal aplicado') ||
+    full.includes('aplicacion incorrecta') ||
+    full.includes('reduccion de plazo') ||
+    full.includes('reduccion de la cuota') ||
+    full.includes('cobertura de cuota') ||
+    full.includes('cuota equivocada') ||
+    full.includes('imputacion del pago') ||
+    full.includes('imputacion de pago');
+
+  const isUnappliedPaymentCase = isPaymentUnappliedIssue(text);
+
+  const isReaplicacion =
+    hasExplicitReallocationRequest ||
+    (!isUnappliedPaymentCase &&
+      (full.includes('abono a capital') ||
+        full.includes('pago a capital') ||
+        full.includes('se aplique al capital') ||
+        full.includes('se aplique a capital') ||
+        full.includes('que el pago se aplique al capital'))) ||
+    ((full.includes('abono') || full.includes('pago') || full.includes('descuento')) &&
       (full.includes('aplicado incorrectamente') ||
         full.includes('aplicaron incorrectamente') ||
         full.includes('mal aplicado') ||
-        full.includes('aplicacion incorrecta')) &&
+        full.includes('aplicacion incorrecta') ||
+        full.includes('aplicado a otra obligacion')) &&
       ((full.includes('credito') && !full.includes('tarjeta de credito') && !full.includes('tarjeta credito')) ||
         full.includes('prestamo') ||
         full.includes('vivienda') ||
@@ -3066,52 +3924,53 @@ export function detectCreditoCartera(
         full.includes('capital') ||
         full.includes('intereses') ||
         full.includes('cuota')));
-  if (isReaplicacion) {
-    const kws = ['reaplicar', 'reaplicacion', 'reaplicaciones', 'abono a capital', 'pago a capital', 'reduccion de la cuota', 'cobertura de cuota', 'imputacion del pago', 'corregir la aplicacion', 'trasladar'];
+  if (isReaplicacion && !(isUnappliedPaymentCase && !hasExplicitReallocationRequest)) {
+    const kws = ['reaplicar', 'reaplicacion', 'reaplicaciones', 'abono a capital', 'pago a capital', 'reduccion de plazo', 'reduccion de la cuota', 'cobertura de cuota', 'imputacion del pago', 'corregir la aplicacion', 'aplicado a otra obligacion', 'trasladar'];
     const evidencia = extractEvidence(kws);
     return {
       matches: true,
       subcategoria: 'REAPLICACIONES',
-      intencion: 'Solicitud de reaplicación, redistribución o cambio en la imputación de pagos o abonos a capital o plazo',
-      problema: `Solicitud de reaplicación o cambio en la imputación de pagos en ${prod.toLowerCase()}`,
-      solicitud: 'Reaplicar el pago o abono realizado a capital, reducción de cuota o plazo pactado',
-      resumen: generateConciseSummary(text, 'CRÉDITOS / CARTERA', 'REAPLICACIONES', prod, 'Solicita reaplicación o cambio en la imputación de su pago a capital o plazo.'),
+      intencion: 'Solicitud de reaplicación, traslado o cambio en la imputación de pagos o abonos a capital o plazo',
+      problema: `Solicitud de reaplicación, traslado o cambio en la imputación de pagos en ${prod.toLowerCase()}`,
+      solicitud: 'Reaplicar o trasladar el pago o abono realizado a la obligación, capital, reducción de cuota o plazo pactado',
+      resumen: generateConciseSummary(text, 'CRÉDITOS / CARTERA', 'REAPLICACIONES', prod, 'Solicita reaplicación, traslado o cambio en la imputación de su pago o descuento.'),
       evidencia,
       producto_detectado: prod
     };
   }
 
-  // 5. HÁBITO DE PAGO
+  // 5. HÁBITO DE PAGO (amortización recurrente donde pagos van a intereses; NO confundir con pago puntual debitado no aplicado)
   const isHabitoPago =
-    full.includes('habito de pago') ||
-    full.includes('por que mi pago no se aplica a capital') ||
-    full.includes('mi pago no se aplica a capital') ||
-    full.includes('todo mi pago se esta yendo a intereses') ||
-    full.includes('todo se va a intereses') ||
-    full.includes('la mayoria se va a intereses') ||
-    full.includes('todo se aplica a intereses') ||
-    full.includes('se aplica principalmente a intereses') ||
-    full.includes('no disminuye el saldo de mi deuda') ||
-    full.includes('el saldo de mi deuda no disminuye') ||
-    full.includes('la deuda no disminuye') ||
-    full.includes('mi obligacion no disminuye') ||
-    full.includes('mi saldo no disminuye') ||
-    full.includes('estoy pagando y debo lo mismo') ||
-    full.includes('pago y sigo debiendo lo mismo') ||
-    full.includes('pago mensualmente pero la deuda sigue igual') ||
-    full.includes('debo lo mismo') ||
-    full.includes('no veo que baje el capital') ||
-    full.includes('el capital no baja') ||
-    full.includes('no baja el capital') ||
-    full.includes('pago que no disminuye capital') ||
-    full.includes('no entiendo como se distribuyen mis pagos') ||
-    full.includes('los abonos no estan reduciendo el capital') ||
-    full.includes('no se refleja la reduccion de mi deuda') ||
-    full.includes('solicito explicacion de la distribucion de mis cuotas') ||
-    full.includes('distribucion de mis cuotas') ||
-    full.includes('estoy pagando intereses y el capital no disminuye') ||
-    full.includes('mi saldo no baja despues de pagar') ||
-    full.includes('comportamiento de mi obligacion no corresponde');
+    !isUnappliedPaymentCase &&
+    (full.includes('habito de pago') ||
+      full.includes('por que mi pago no se aplica a capital') ||
+      full.includes('mi pago no se aplica a capital') ||
+      full.includes('todo mi pago se esta yendo a intereses') ||
+      full.includes('todo se va a intereses') ||
+      full.includes('la mayoria se va a intereses') ||
+      full.includes('todo se aplica a intereses') ||
+      full.includes('se aplica principalmente a intereses') ||
+      full.includes('no disminuye el saldo de mi deuda') ||
+      full.includes('el saldo de mi deuda no disminuye') ||
+      full.includes('la deuda no disminuye') ||
+      full.includes('mi obligacion no disminuye') ||
+      full.includes('mi saldo no disminuye') ||
+      full.includes('estoy pagando y debo lo mismo') ||
+      full.includes('pago y sigo debiendo lo mismo') ||
+      full.includes('pago mensualmente pero la deuda sigue igual') ||
+      full.includes('debo lo mismo') ||
+      full.includes('no veo que baje el capital') ||
+      full.includes('el capital no baja') ||
+      full.includes('no baja el capital') ||
+      full.includes('pago que no disminuye capital') ||
+      full.includes('no entiendo como se distribuyen mis pagos') ||
+      full.includes('los abonos no estan reduciendo el capital') ||
+      full.includes('no se refleja la reduccion de mi deuda') ||
+      full.includes('solicito explicacion de la distribucion de mis cuotas') ||
+      full.includes('distribucion de mis cuotas') ||
+      full.includes('estoy pagando intereses y el capital no disminuye') ||
+      full.includes('mi saldo no baja despues de pagar') ||
+      full.includes('comportamiento de mi obligacion no corresponde'));
   if (isHabitoPago) {
     const kws = ['todo mi pago se esta yendo a intereses', 'todo se aplica a intereses', 'no disminuye el saldo', 'no disminuye capital', 'el capital no baja', 'estoy pagando y debo lo mismo', 'debo lo mismo', 'distribucion de mis cuotas', 'habito de pago'];
     const evidencia = extractEvidence(kws);
@@ -3211,79 +4070,11 @@ export function detectCreditoCartera(
     };
   }
 
-  // 8. REVERSIÓN (STRICT CRITERIA — ONLY express reversal/return of a payment ALREADY APPLIED to a cartera obligation)
-  const isUnappliedOrTrackingOrSaldo =
-    full.includes('no aparece aplicado') ||
-    full.includes('no aparece reflejado') ||
-    full.includes('no se ha aplicado') ||
-    full.includes('no ha sido aplicado') ||
-    full.includes('no se ve reflejado') ||
-    full.includes('no veo reflejado') ||
-    full.includes('no se refleja') ||
-    full.includes('no aplicado') ||
-    full.includes('no aplicada') ||
-    full.includes('sin aplicar') ||
-    full.includes('sin reflejar') ||
-    full.includes('pendiente de aplicar') ||
-    full.includes('pendiente de aplicacion') ||
-    full.includes('pendiente de reflejar') ||
-    full.includes('no aparece el pago') ||
-    full.includes('no ha ingresado') ||
-    full.includes('no me han aplicado') ||
-    full.includes('rastrear') ||
-    full.includes('rastreo') ||
-    full.includes('donde quedo aplicado') ||
-    full.includes('validar donde quedo') ||
-    full.includes('verificar donde quedo') ||
-    full.includes('ubicar el pago') ||
-    full.includes('trasladar el pago') ||
-    full.includes('trasladar un pago') ||
-    full.includes('entre obligaciones') ||
-    full.includes('reliquidacion') ||
-    full.includes('reliquidar') ||
-    full.includes('aclaracion de saldo') ||
-    full.includes('aclarar saldo') ||
-    full.includes('aclarar el saldo') ||
-    full.includes('ajuste de saldo') ||
-    full.includes('ajustar el saldo');
-
-  const isCommerceOrPurchaseRefund =
-    (full.includes('compra') || full.includes('comercio') || full.includes('establecimiento') || full.includes('datafono')) &&
-    !full.includes('debito automatico') &&
-    !full.includes('cuota del credito') &&
-    !full.includes('credito de vivienda') &&
-    !full.includes('credito de consumo') &&
-    !full.includes('leasing') &&
-    !full.includes('libranza');
-
-  const hasCarteraPaymentOrDebitContext =
-    full.includes('pago') ||
-    full.includes('abono') ||
-    full.includes('cuota') ||
-    full.includes('obligacion') ||
-    full.includes('credito') ||
-    full.includes('leasing') ||
-    full.includes('libranza') ||
-    full.includes('vivienda') ||
-    full.includes('hipotecari') ||
-    full.includes('consumo') ||
-    full.includes('vehiculo') ||
-    full.includes('cartera') ||
-    full.includes('prestamo') ||
-    full.includes('debito automatico') ||
-    full.includes('nomina') ||
-    full.includes('minimo vital');
-
-  const isReversion =
-    hasExpressCarteraReversionRequest(full) &&
-    hasCarteraPaymentOrDebitContext &&
-    !isUnappliedOrTrackingOrSaldo &&
-    !isCommerceOrPurchaseRefund &&
-    !full.includes('cuota de manejo') &&
-    !full.includes('cuotas de manejo');
+  // 8. REVERSIÓN (REGLA B — SOLO si cumple las tres condiciones: producto de cartera, pago/abono/débito ya realizado, y solicitud expresa de reversar/anular/devolver/deshacer)
+  const isReversion = cumpleReglaBReversionCartera(text, submotivo, detectedProduct);
 
   if (isReversion) {
-    const kws = ['reversion', 'reversar', 'reversado', 'reversen', 'anular el abono', 'anular el pago', 'vuelva a mi cuenta', 'debito automatico', 'minimo vital', 'devolucion', 'reintegro'];
+    const kws = ['reversion', 'reversar', 'reversado', 'reversen', 'anular el abono', 'anular el pago', 'deshacer', 'vuelva a mi cuenta', 'devuelvan', 'devolucion', 'reintegro'];
     const evidencia = extractEvidence(kws);
     return {
       matches: true,
@@ -3325,7 +4116,7 @@ export function detectCreditoCartera(
     full.includes('no estoy de acuerdo con el incremento') ||
     full.includes('no estoy de acuerdo con el aumento de mi cuota') ||
     full.includes('cuota mas alta') ||
-    (full.includes('migracion') && (full.includes('cuota') || full.includes('pagaba'))) ||
+    (full.includes('migracion') && (full.includes('cuota') || full.includes('pagaba')) && !isUnappliedPaymentCase) ||
     full.includes('eso no era lo que pagaba en itau') ||
     full.includes('en itau pagaba un valor diferente') ||
     full.includes('mi cuota era de un valor y ahora me cobran otro') ||
@@ -3445,6 +4236,29 @@ export function detectCreditoCartera(
     full.includes('revisar las cuotas') ||
     full.includes('revisar cuotas');
 
+  // Secondary 1.5: Libranza - Descuento de nómina NO realizado (no hubo pago realizado, no va a PAGOS / ABONOS)
+  const isLibranzaDescuentoNoRealizado =
+    prod === 'LIBRANZA' &&
+    (full.includes('no me realizaron el descuento') ||
+      full.includes('no me descontaron') ||
+      full.includes('no se realizo el descuento') ||
+      full.includes('descuento no realizado') ||
+      full.includes('no se desconto'));
+
+  if (isLibranzaDescuentoNoRealizado) {
+    const evidencia = extractEvidence(['no me realizaron el descuento', 'no me descontaron', 'descuento no realizado', 'libranza', 'nomina']);
+    return {
+      matches: true,
+      subcategoria: 'ESTADO DE OBLIGACIÓN / SALDOS',
+      intencion: 'Consulta sobre descuento de nómina no realizado para cuota de libranza',
+      problema: 'Descuento de nómina no realizado para la cuota de libranza (no existe pago aplicado pendiente)',
+      solicitud: 'Verificar el estado de la cuota de libranza y el motivo por el cual no se efectuó el descuento de nómina',
+      resumen: generateConciseSummary(text, 'CRÉDITOS / CARTERA', 'ESTADO DE OBLIGACIÓN / SALDOS', 'LIBRANZA', 'Reporta que no le realizaron el descuento de nómina para su libranza.'),
+      evidencia,
+      producto_detectado: 'LIBRANZA'
+    };
+  }
+
   // Secondary 2: Reliquidación, aclaración o ajuste de saldo de obligación de cartera
   const isReliquidacionSaldoCartera =
     hasGenericCreditTerm &&
@@ -3459,7 +4273,7 @@ export function detectCreditoCartera(
       full.includes('estado de la obligacion') ||
       full.includes('estado de mi obligacion'));
 
-  if (isReliquidacionSaldoCartera && !isPaymentUnappliedIssue(text)) {
+  if (isReliquidacionSaldoCartera && !isUnappliedPaymentCase) {
     const kws = ['reliquidacion', 'reliquidar', 'aclaracion de saldo', 'ajuste de saldo', 'ajuste en el saldo', 'estado de la obligacion', 'saldo'];
     const evidencia = extractEvidence(kws);
     return {
@@ -3474,7 +4288,15 @@ export function detectCreditoCartera(
     };
   }
 
-  if (hasGenericCreditTerm && hasGenericInstallment && !isPaymentUnappliedIssue(text)) {
+  const isInformationalPaymentQuery =
+    full.includes('canales disponibles para pagar') ||
+    full.includes('canales para pagar') ||
+    full.includes('donde puedo pagar') ||
+    full.includes('como puedo pagar') ||
+    full.includes('valor del pago minimo') ||
+    (full.includes('fecha limite de pago') && (full.includes('informacion') || full.includes('consultar') || full.includes('cual es')));
+
+  if (hasGenericCreditTerm && hasGenericInstallment && !isUnappliedPaymentCase && !isInformationalPaymentQuery) {
     const kws = ['cuota del credito', 'cuota mensual', 'cuotas', 'cuota', 'credito'];
     const evidencia = extractEvidence(kws);
     return {
@@ -3980,6 +4802,24 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     };
   }
 
+  // Referencia exclusiva a adjunto, soporte o correo sin contexto ni requerimiento descrito
+  if (isAttachmentWithoutContext(rawText)) {
+    return {
+      expediente,
+      categoria_principal: 'REVISIÓN HUMANA',
+      subcategoria: 'INFORMACIÓN INSUFICIENTE',
+      resumen_requerimiento: 'Solo remite a adjunto o correo sin describir el requerimiento.',
+      intencion_cliente: 'Información insuficiente para identificar el motivo sin consultar el adjunto',
+      confianza: 35,
+      requiere_revision_humana: true,
+      motivo_de_revision: 'La descripción únicamente remite a un documento adjunto, soporte o correo sin precisar producto, hecho ni solicitud.',
+      producto_detectado: detectedProduct,
+      problema_principal: 'Remisión exclusiva a adjunto o soporte sin descripción del caso',
+      solicitud_cliente: 'No especificada en el texto (requiere revisar adjunto)',
+      evidencia_textual: rawText
+    };
+  }
+
   // Mención aislada de producto sin acción, sin reclamo y sin verbo
   const isIsolatedProduct =
     cleanAlpha === 'cuentadeahorros' ||
@@ -4078,65 +4918,85 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     (cdtRes.subcategoria === 'APERTURA' && !lower.includes('suplant') && !lower.includes('robaron'))
   );
 
+  const isClarificationWithoutFraudDenial =
+    lower.includes('no entiendo') ||
+    lower.includes('no conozco la procedencia') ||
+    lower.includes('solicito aclaracion') ||
+    lower.includes('pedir aclaracion') ||
+    lower.includes('solicito explicacion') ||
+    lower.includes('detalle de transacciones') ||
+    lower.includes('detalle de movimientos') ||
+    lower.includes('consolidacion y detalle') ||
+    lower.includes('tengo dudas con');
+
+  const hasExpressFraudDenial =
+    lower.includes('no reconozco') ||
+    lower.includes('no reconoce') ||
+    lower.includes('no reconocid') ||
+    lower.includes('desconozco') ||
+    lower.includes('desconoce') ||
+    lower.includes('desconocemos') ||
+    lower.includes('yo no hice') ||
+    lower.includes('no fui yo') ||
+    lower.includes('no lo hice') ||
+    lower.includes('no realice') ||
+    lower.includes('no he realizado') ||
+    lower.includes('no he hecho') ||
+    lower.includes('no autorice') ||
+    lower.includes('no autorizo') ||
+    lower.includes('no autoriza') ||
+    lower.includes('no autorizada') ||
+    lower.includes('sin autorizacion') ||
+    lower.includes('sin mi autorizacion') ||
+    lower.includes('sin consentimiento') ||
+    lower.includes('nunca hice') ||
+    lower.includes('nunca realice') ||
+    lower.includes('no recuerdo haber realizado') ||
+    lower.includes('me robaron') ||
+    lower.includes('me hurtaron') ||
+    lower.includes('hurto') ||
+    lower.includes('robo') ||
+    lower.includes('clonacion') ||
+    lower.includes('clonada') ||
+    lower.includes('clonaron') ||
+    lower.includes('suplantacion') ||
+    lower.includes('suplantaron') ||
+    lower.includes('uso no autorizado') ||
+    lower.includes('operacion desconocida') ||
+    lower.includes('movimiento desconocido') ||
+    lower.includes('compra desconocida') ||
+    lower.includes('debito desconocido') ||
+    lower.includes('retiro desconocido') ||
+    lower.includes('transaccion desconocida') ||
+    lower.includes('consumo desconocido') ||
+    lower.includes('compra que no hice') ||
+    lower.includes('debito que no hice') ||
+    lower.includes('retiro que no hice') ||
+    lower.includes('pago que no hice') ||
+    lower.includes('no reconozco el producto') ||
+    lower.includes('no reconozco esta tarjeta') ||
+    lower.includes('no reconozco esta cuenta') ||
+    lower.includes('fraude') ||
+    lower.includes('fraudulenta') ||
+    submotivoLower.includes('no reconoce') ||
+    submotivoLower.includes('fraude');
+
+  const hasSoftUnknownFraudCue =
+    lower.includes('desconocid') ||
+    lower.includes('no tengo conocimiento') ||
+    lower.includes('no se que es') ||
+    lower.includes('no se de donde salio') ||
+    lower.includes('no se de que es') ||
+    lower.includes('cargo desconocido');
+
   const isFraudManifestation =
-    !isInsuranceDispute && !isCondicionesDispute && !isCuotaManejoDispute && !isCobranzaDispute && !isCreditoDispute && !isCDTOperationalDispute && (
-      lower.includes('no reconozco') ||
-      lower.includes('no reconoce') ||
-      lower.includes('no reconocid') ||
-      lower.includes('desconozco') ||
-      lower.includes('desconoce') ||
-      lower.includes('desconocemos') ||
-      lower.includes('desconocid') ||
-      lower.includes('yo no hice') ||
-      lower.includes('no fui yo') ||
-      lower.includes('no lo hice') ||
-      lower.includes('no realice') ||
-      lower.includes('no he realizado') ||
-      lower.includes('no he hecho') ||
-      lower.includes('no autorice') ||
-      lower.includes('no autorizo') ||
-      lower.includes('no autoriza') ||
-      lower.includes('no autorizada') ||
-      lower.includes('sin autorizacion') ||
-      lower.includes('sin mi autorizacion') ||
-      lower.includes('sin consentimiento') ||
-      lower.includes('no tengo conocimiento') ||
-      lower.includes('no se que es') ||
-      lower.includes('no se de donde salio') ||
-      lower.includes('no se de que es') ||
-      lower.includes('nunca hice') ||
-      lower.includes('nunca realice') ||
-      lower.includes('no recuerdo haber realizado') ||
-      lower.includes('me robaron') ||
-      lower.includes('me hurtaron') ||
-      lower.includes('hurto') ||
-      lower.includes('robo') ||
-      lower.includes('clonacion') ||
-      lower.includes('clonada') ||
-      lower.includes('clonaron') ||
-      lower.includes('suplantacion') ||
-      lower.includes('suplantaron') ||
-      lower.includes('uso no autorizado') ||
-      lower.includes('operacion desconocida') ||
-      lower.includes('movimiento desconocido') ||
-      lower.includes('compra desconocida') ||
-      lower.includes('debito desconocido') ||
-      lower.includes('retiro desconocido') ||
-      lower.includes('cargo desconocido') ||
-      lower.includes('transaccion desconocida') ||
-      lower.includes('consumo desconocido') ||
-      lower.includes('compra que no hice') ||
-      lower.includes('debito que no hice') ||
-      lower.includes('retiro que no hice') ||
-      lower.includes('pago que no hice') ||
-      lower.includes('no reconozco el producto') ||
-      lower.includes('no reconozco esta tarjeta') ||
-      lower.includes('no reconozco esta cuenta') ||
-      lower.includes('fraude') ||
-      lower.includes('fraudulenta') ||
-      submotivoLower.includes('no reconoce') ||
-      submotivoLower.includes('fraude')
-    );
+    !isInsuranceDispute &&
+    !isCondicionesDispute &&
+    !isCuotaManejoDispute &&
+    !isCobranzaDispute &&
+    !isCreditoDispute &&
+    !isCDTOperationalDispute &&
+    (hasExpressFraudDenial || (hasSoftUnknownFraudCue && !isClarificationWithoutFraudDenial));
 
   if (isFraudManifestation) {
     const isTheft =
@@ -4644,22 +5504,132 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     };
   }
 
-  // 8.2 TARJETA / PAGOS: Pagos no aplicados, no reflejados, rastreo, demorados, duplicados o reversión de pago de TC
-  const isCardPrimary = isCreditCardPrimaryContext(
+  // 8.15 REGLA A: Ambigüedad real entre TARJETA DE CRÉDITO y CRÉDITOS / CARTERA (menciona ambos sin aclarar sobre cuál producto pide la acción)
+  const productoTcCartera = analizarProductoTarjetaVsCartera(
+    rawText,
+    record.submotivo_original || record.resumen_original || '',
+    detectedProduct
+  );
+  if (productoTcCartera.esAmbiguo) {
+    return {
+      expediente,
+      categoria_principal: 'REVISIÓN HUMANA',
+      subcategoria: 'INFORMACIÓN INSUFICIENTE',
+      resumen_requerimiento: generateConciseSummary(
+        rawText,
+        'REVISIÓN HUMANA',
+        'INFORMACIÓN INSUFICIENTE',
+        'NO ESPECIFICADO',
+        'Menciona tarjeta de crédito y cartera sin precisar sobre cuál producto solicita la gestión.'
+      ),
+      intencion_cliente: 'Aclaración del producto involucrado (tarjeta de crédito vs. cartera)',
+      confianza: 45,
+      requiere_revision_humana: true,
+      motivo_de_revision:
+        'El expediente menciona señales tanto de tarjeta de crédito como de crédito/cartera y no permite determinar con certeza sobre cuál producto se solicita la acción.',
+      producto_detectado: 'NO ESPECIFICADO',
+      problema_principal: 'Ambigüedad de producto entre tarjeta de crédito y obligación de cartera',
+      solicitud_cliente: 'Confirmar el producto específico sobre el cual aplica la solicitud',
+      evidencia_textual: rawText.slice(0, 120)
+    };
+  }
+
+  // 8.2 TARJETA / TODOS LOS PRODUCTOS – PAGOS / ABONOS:
+  // Analiza PRODUCTO -> MOVIMIENTO -> NOVEDAD -> SOLICITUD con exclusiones estrictas.
+  const isCardPrimary = esTarjetaCredito(
     rawText,
     record.submotivo_original || record.resumen_original || '',
     detectedProduct
   );
   const effectiveProduct = isCardPrimary ? 'TARJETA DE CRÉDITO' : detectedProduct;
+  const payCtx = analyzePaymentContext(rawText, record.submotivo_original || '', effectiveProduct);
 
-  const isTransferOnly = lower.includes('transferencia') || lower.includes('transferi');
-  const hasPaymentWord = lower.includes('pago') || lower.includes('pague') || lower.includes('pagos') || lower.includes('abono');
+  // Sec. 11: Si pide reversar una "operación/transacción/movimiento" sin aclarar si fue pago o compra -> Revisión humana
+  if (payCtx.esReversionOperacionAmbigua) {
+    return {
+      expediente,
+      categoria_principal: 'REVISIÓN HUMANA',
+      subcategoria: 'INFORMACIÓN INSUFICIENTE',
+      resumen_requerimiento: generateConciseSummary(
+        rawText,
+        'REVISIÓN HUMANA',
+        'INFORMACIÓN INSUFICIENTE',
+        effectiveProduct,
+        'Solicita reversar una operación sin aclarar si corresponde a un pago o a una compra.'
+      ),
+      intencion_cliente: 'Aclarar naturaleza de la operación a reversar (pago vs. compra)',
+      confianza: 45,
+      requiere_revision_humana: true,
+      motivo_de_revision:
+        'El cliente solicita reversar una operación pero no aporta información suficiente para determinar si corresponde a un pago realizado o a una compra comercial.',
+      producto_detectado: effectiveProduct,
+      problema_principal: 'Solicitud de reversión de operación ambigua sin definir si corresponde a pago o compra',
+      solicitud_cliente: 'Confirmar si la operación a reversar es un pago a obligación o una compra comercial',
+      evidencia_textual: rawText.trim()
+    };
+  }
+
+  const hasObligationTarget =
+    isCardPrimary ||
+    effectiveProduct === 'CRÉDITO DE VIVIENDA' ||
+    effectiveProduct === 'CRÉDITO DE CONSUMO' ||
+    effectiveProduct === 'CRÉDITO DE VEHÍCULO' ||
+    effectiveProduct === 'CRÉDITO DE LIBRE INVERSIÓN' ||
+    effectiveProduct === 'CRÉDITO ROTATIVO' ||
+    effectiveProduct === 'CRÉDITO / CARTERA' ||
+    effectiveProduct === 'LEASING' ||
+    effectiveProduct === 'LIBRANZA';
+
+  const isTransferOnly =
+    (lower.includes('transferencia') || lower.includes('transferi')) &&
+    !hasObligationTarget;
+
+  const hasPaymentWord =
+    lower.includes('pago') ||
+    lower.includes('pague') ||
+    lower.includes('pagos') ||
+    lower.includes('abono') ||
+    lower.includes('abone') ||
+    lower.includes('prepago') ||
+    lower.includes('canon') ||
+    lower.includes('canones');
+
+  const hasCommerceOrNonPaymentExclusion =
+    lower.includes('comercio') ||
+    lower.includes('establecimiento') ||
+    lower.includes('datafono') ||
+    lower.includes('mercado pago') ||
+    lower.includes('devolucion de compra') ||
+    lower.includes('reversion de compra') ||
+    lower.includes('reembolso') ||
+    lower.includes('cashback') ||
+    lower.includes('milla') ||
+    lower.includes('latam') ||
+    lower.includes('puntos') ||
+    (lower.includes('compra') && !lower.includes('pague mi tarjeta') && !lower.includes('pago de mi tarjeta')) ||
+    lower.includes('restaurante') ||
+    lower.includes('aerolinea') ||
+    payCtx.esConsultaInformativaPago ||
+    payCtx.esDescuentoNominaNoRealizado;
+
   const hasReflectionOrDuplicateIssue =
     lower.includes('no se ve reflejado') ||
+    lower.includes('no se ve reflejada') ||
     lower.includes('no veo reflejado') ||
     lower.includes('no se refleja') ||
+    lower.includes('no se reflejo') ||
     lower.includes('no aplicado') ||
+    lower.includes('no aplicada') ||
+    lower.includes('no fue aplicado') ||
+    lower.includes('no fue aplicada') ||
+    lower.includes('no ha sido aplicado') ||
+    lower.includes('no ha sido aplicada') ||
     lower.includes('no aparece aplicado') ||
+    lower.includes('no aparece aplicada') ||
+    lower.includes('no aparece acreditado') ||
+    lower.includes('no aparece acreditada') ||
+    lower.includes('no fue reconocido') ||
+    lower.includes('no fue reconocida') ||
     lower.includes('no aparece el pago') ||
     lower.includes('pendiente de reflejar') ||
     lower.includes('rastrear') ||
@@ -4673,18 +5643,25 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     lower.includes('doble cobro') ||
     lower.includes('pago incorrecto') ||
     lower.includes('abono mal aplicado') ||
+    lower.includes('aplicado a otra tarjeta') ||
     lower.includes('aplicado incorrectamente') ||
     lower.includes('aplicaron incorrectamente') ||
     lower.includes('mal aplicado') ||
-    lower.includes('aplicacion incorrecta');
+    lower.includes('aplicacion incorrecta') ||
+    payCtx.esPagoParcial ||
+    payCtx.esPagoReversadoInesperado;
 
   const isCardPaymentReversal =
     isCardPrimary &&
     hasPaymentWord &&
-    (lower.includes('revers') || lower.includes('devolucion') || lower.includes('reintegro') || lower.includes('anular'));
+    !hasCommerceOrNonPaymentExclusion &&
+    (lower.includes('revers') || lower.includes('devolucion') || lower.includes('devuelv') || lower.includes('devolv') || lower.includes('reintegro') || lower.includes('anular'));
 
   const isDebitoAutomaticoPago =
     lower.includes('debito automatico') ||
+    lower.includes('debitaron automaticamente') ||
+    lower.includes('debitado automaticamente') ||
+    lower.includes('debita automaticamente') ||
     lower.includes('domiciliacion') ||
     lower.includes('domiciliar');
 
@@ -4703,50 +5680,85 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
         lower.includes('servicio')));
 
   const isPaymentIssue =
-    (hasPaymentWord && hasReflectionOrDuplicateIssue) ||
+    (!hasCommerceOrNonPaymentExclusion && hasPaymentWord && hasReflectionOrDuplicateIssue) ||
     isCardPaymentReversal ||
-    (!isTransferOnly && isPaymentUnappliedIssue(rawText)) ||
+    (!isTransferOnly && !hasCommerceOrNonPaymentExclusion && isPaymentUnappliedIssue(rawText)) ||
     isDebitoAutomaticoPago ||
-    (hasPaymentWord && isPagoRecaudoConvenio) ||
-    lower.includes('pago no aplicado') ||
-    lower.includes('pago duplicado') ||
+    (!hasCommerceOrNonPaymentExclusion && hasPaymentWord && isPagoRecaudoConvenio) ||
+    (!hasCommerceOrNonPaymentExclusion && lower.includes('pago no aplicado')) ||
+    (!hasCommerceOrNonPaymentExclusion && lower.includes('pago duplicado')) ||
     lower.includes('debito duplicado del pago');
 
   if (isPaymentIssue) {
     const prodDesc = effectiveProduct !== 'NO ESPECIFICADO' ? ` de ${effectiveProduct.toLowerCase()}` : '';
+    const channelSuffix = payCtx.canal !== 'No especificado' ? ` vía ${payCtx.canal.toLowerCase()}` : '';
     const subPago = isDebitoAutomaticoPago
       ? 'DÉBITOS AUTOMÁTICOS'
       : isPagoRecaudoConvenio
         ? 'PAGOS Y RECAUDOS'
         : 'APLICACIÓN DE PAGO';
-    const problemaPago =
-      isCardPaymentReversal
-        ? `Solicitud de reversión o ajuste de pago realizado${prodDesc}`
-        : subPago === 'DÉBITOS AUTOMÁTICOS'
-          ? `Gestión o novedad en débito automático${prodDesc}`
-          : subPago === 'PAGOS Y RECAUDOS'
-            ? `Inconveniente con pago de factura, convenio o servicio público${prodDesc}`
-            : `Pago${prodDesc} no aplicado, mal aplicado, duplicado o pendiente de reflejar`;
+
+    let problemaPago = `Pago${prodDesc} no aplicado o pendiente de reflejar${channelSuffix}`;
+    if (isCardPaymentReversal && !payCtx.esPagoReversadoInesperado) {
+      problemaPago = `Solicitud de reversión o ajuste de pago realizado${prodDesc}`;
+    } else if (subPago === 'DÉBITOS AUTOMÁTICOS') {
+      problemaPago = `Gestión o novedad en débito automático${prodDesc}`;
+    } else if (subPago === 'PAGOS Y RECAUDOS') {
+      problemaPago = `Inconveniente con pago de factura, convenio o servicio público${prodDesc}`;
+    } else if (payCtx.esPagoReversadoInesperado) {
+      problemaPago = `Pago${prodDesc} reversado inesperadamente tras haber sido registrado${channelSuffix}`;
+    } else if (payCtx.esPagoParcial) {
+      problemaPago = `Pago parcialmente aplicado${prodDesc} con diferencia pendiente de aplicar${channelSuffix}`;
+    } else if (payCtx.esPagoMalAplicado) {
+      problemaPago = `Pago${prodDesc} aplicado incorrectamente o acreditado a otro producto${channelSuffix}`;
+    } else if (payCtx.esPagoDuplicado) {
+      problemaPago = `Pago duplicado${prodDesc}${channelSuffix} pendiente de verificación y ajuste`;
+    } else if (payCtx.canal === 'Descuento de nómina') {
+      problemaPago = `Descuento de nómina manifestado por el cliente no acreditado${prodDesc}`;
+    }
+
     const solicitudPago =
-      isCardPaymentReversal
+      isCardPaymentReversal && !payCtx.esPagoReversadoInesperado
         ? 'Revisión, reversión o ajuste del pago realizado a la tarjeta de crédito'
         : subPago === 'DÉBITOS AUTOMÁTICOS'
           ? 'Inscripción, cancelación o revisión del débito automático'
           : subPago === 'PAGOS Y RECAUDOS'
             ? 'Validación y aplicación del pago de convenio o factura realizada'
-            : 'Aplicación correcta y actualización de saldo del pago realizado';
+            : payCtx.esPagoParcial
+              ? 'Validar el valor total pagado y aplicar la diferencia pendiente en el producto'
+              : payCtx.esPagoReversadoInesperado
+                ? 'Verificar el motivo de la reversión del pago y gestionar su aplicación en la obligación'
+                : 'Verificar la recepción y aplicación del pago para actualizar el saldo del producto';
+
+    // Build concise summary preserving separate dates/amounts (never summing multiple values)
+    const detailBits: string[] = [];
+    if (effectiveProduct !== 'NO ESPECIFICADO') detailBits.push(effectiveProduct.toLowerCase());
+    if (payCtx.valores.length === 1) detailBits.push(payCtx.valores[0]);
+    else if (payCtx.valores.length > 1) detailBits.push(`${payCtx.valores.slice(0, 2).join(' y ')}`);
+    if (payCtx.fechas.length === 1) detailBits.push(payCtx.fechas[0]);
+    else if (payCtx.fechas.length > 1) detailBits.push(`${payCtx.fechas.slice(0, 2).join(' y ')}`);
+    if (payCtx.canal !== 'No especificado') detailBits.push(`por ${payCtx.canal.toLowerCase()}`);
+
+    const summaryBase =
+      detailBits.length > 0
+        ? `Reporta ${payCtx.estadoPago.toLowerCase()} (${detailBits.join(', ')}); solicita verificación y aplicación.`
+        : `Cliente reporta novedad en ${subPago.toLowerCase()}${prodDesc}.`;
+
+    // Graduated confidence: ALTO (97) when product + payment + novelty are clear; MEDIO (78) when product is unspecified
+    const confPago = effectiveProduct !== 'NO ESPECIFICADO' ? 97 : 78;
+
     return {
       expediente,
       categoria_principal: 'PAGOS / ABONOS',
       subcategoria: subPago,
-      resumen_requerimiento: generateConciseSummary(rawText, 'PAGOS / ABONOS', subPago, effectiveProduct, `Cliente reporta novedad en ${subPago.toLowerCase()}${prodDesc}.`),
+      resumen_requerimiento: generateConciseSummary(rawText, 'PAGOS / ABONOS', subPago, effectiveProduct, summaryBase),
       intencion_cliente: solicitudPago,
-      confianza: 97,
+      confianza: confPago,
       requiere_revision_humana: false,
       producto_detectado: effectiveProduct,
       problema_principal: problemaPago,
       solicitud_cliente: solicitudPago,
-      evidencia_textual: rawText.slice(0, 100)
+      evidencia_textual: payCtx.evidenciaPago
     };
   }
 
@@ -4787,10 +5799,17 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
   // 8.4 TARJETA: Cupo, avances y disponibilidad
   const isCupoOrAvances =
     lower.includes('aumento de cupo') ||
+    lower.includes('aumentar el cupo') ||
+    lower.includes('aumentar cupo') ||
     lower.includes('solicitud de cupo') ||
     lower.includes('incremento de cupo') ||
     lower.includes('ampliacion de cupo') ||
+    lower.includes('ampliar el cupo') ||
     lower.includes('disminucion de cupo') ||
+    lower.includes('disminuir el cupo') ||
+    lower.includes('disminuir cupo') ||
+    lower.includes('reducir el cupo') ||
+    lower.includes('reducir cupo') ||
     lower.includes('redujeron el cupo') ||
     lower.includes('bajaron el cupo') ||
     lower.includes('disminuyeron el cupo') ||
@@ -4804,30 +5823,76 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     lower.includes('cupo de mi tarjeta') ||
     lower.includes('avance') ||
     lower.includes('avances') ||
-    lower.includes('disponibilidad de cupo');
+    lower.includes('disponibilidad de cupo') ||
+    (isCardPrimary &&
+      (lower.includes('reducir el limite') ||
+        lower.includes('bajar el limite') ||
+        lower.includes('disminuir el limite') ||
+        lower.includes('aumentar el limite') ||
+        lower.includes('ampliar el limite') ||
+        lower.includes('ajuste de limite') ||
+        lower.includes('limite de mi tarjeta') ||
+        lower.includes('limite de la tarjeta') ||
+        lower.includes('limite de credito')));
 
   if (isCupoOrAvances) {
     return {
       expediente,
       categoria_principal: 'TARJETAS',
       subcategoria: 'CUPO Y AVANCES',
-      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'CUPO Y AVANCES', 'TARJETA DE CRÉDITO', `Cliente solicita aumento de cupo o gestión de avances en su tarjeta de crédito.`),
-      intencion_cliente: 'Gestión de cupo, disponibilidad o avances de tarjeta de crédito',
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'CUPO Y AVANCES', 'TARJETA DE CRÉDITO', `Cliente solicita ajuste de cupo o gestión de avances en su tarjeta de crédito.`),
+      intencion_cliente: 'Gestión de cupo, límite, disponibilidad o avances de tarjeta de crédito',
       confianza: 97,
       requiere_revision_humana: false,
       producto_detectado: 'TARJETA DE CRÉDITO',
       problema_principal: 'Límite de crédito, disponibilidad de cupo o avances en tarjeta',
-      solicitud_cliente: 'Aumento, ajuste de cupo o habilitación para realizar avances',
+      solicitud_cliente: 'Aumento, reducción, ajuste de cupo o habilitación para realizar avances',
       evidencia_textual: rawText.slice(0, 100)
     };
   }
 
-  // 8.5 TARJETA: Devolución de compras, cobros y transacciones comerciales con tarjeta
-  const hasRefundWord = lower.includes('devolucion') || lower.includes('reintegro') || lower.includes('reversion') || lower.includes('reversar');
-  const hasCommerceWord = lower.includes('compra') || lower.includes('comercio') || lower.includes('establecimiento') || lower.includes('datafono');
+  // 8.5 TARJETA: Devolución de compras, reembolsos, cobros y transacciones comerciales con tarjeta
+  const hasRefundWord =
+    lower.includes('devolucion') ||
+    lower.includes('devuelv') ||
+    lower.includes('devolv') ||
+    lower.includes('reembols') ||
+    lower.includes('reintegro') ||
+    lower.includes('reversion') ||
+    lower.includes('reversar');
+  const hasCommerceWord =
+    lower.includes('compra') ||
+    lower.includes('comercio') ||
+    lower.includes('establecimiento') ||
+    lower.includes('datafono') ||
+    lower.includes('mercado pago') ||
+    (isCardPrimary &&
+      (lower.includes('restaurante') ||
+        lower.includes('almacen') ||
+        lower.includes('tienda') ||
+        lower.includes('supermercado') ||
+        lower.includes('hotel') ||
+        lower.includes('aerolinea')));
+  const hasDoubleChargeWord =
+    lower.includes('cobro doble') ||
+    lower.includes('doble cobro') ||
+    lower.includes('cobraron doble') ||
+    lower.includes('cobrado doble') ||
+    lower.includes('cobro duplicado') ||
+    lower.includes('cobrado dos veces') ||
+    lower.includes('cobraron dos veces') ||
+    lower.includes('cargo doble') ||
+    lower.includes('cargo duplicado') ||
+    lower.includes('cargaron doble') ||
+    lower.includes('cargaron dos veces') ||
+    lower.includes('cargado dos veces') ||
+    lower.includes('duplicado') ||
+    lower.includes('dos veces');
 
   const isPurchaseRefund =
     (hasRefundWord && hasCommerceWord) ||
+    (hasCommerceWord && hasDoubleChargeWord) ||
+    (isCardPrimary && hasDoubleChargeWord && !hasPaymentWord) ||
     (isCardPrimary && hasRefundWord && (lower.includes('cobro') || lower.includes('cargo') || lower.includes('transaccion'))) ||
     lower.includes('compra duplicada en comercio') ||
     lower.includes('doble cobro en datafono') ||
@@ -4838,12 +5903,12 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
       expediente,
       categoria_principal: 'TARJETAS',
       subcategoria: 'COMPRAS Y DEVOLUCIONES',
-      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'COMPRAS Y DEVOLUCIONES', 'TARJETA DE CRÉDITO', `Cliente solicita devolución o reintegro de compra o cobro realizado con tarjeta.`),
-      intencion_cliente: 'Acreditación de reintegro o devolución de compra o cobro en tarjeta',
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'COMPRAS Y DEVOLUCIONES', 'TARJETA DE CRÉDITO', `Cliente solicita devolución o revisión de compra o cobro en comercio con tarjeta.`),
+      intencion_cliente: 'Acreditación de reintegro, devolución o revisión de cobro comercial en tarjeta',
       confianza: 96,
       requiere_revision_humana: false,
       producto_detectado: effectiveProduct !== 'NO ESPECIFICADO' ? effectiveProduct : 'TARJETA DE CRÉDITO',
-      problema_principal: 'Devolución de compra o cobro realizado a la tarjeta de crédito',
+      problema_principal: 'Devolución de compra o cobro comercial registrado en la tarjeta de crédito',
       solicitud_cliente: 'Acreditación del dinero o devolución del cobro realizado en la tarjeta',
       evidencia_textual: rawText.slice(0, 100)
     };
@@ -4860,7 +5925,17 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     lower.includes('rediferir') ||
     lower.includes('rediferido') ||
     lower.includes('plazo de cuotas') ||
-    lower.includes('financiacion de compras');
+    lower.includes('financiacion de compras') ||
+    (isCardPrimary &&
+      !lower.includes('cuota de manejo') &&
+      (lower.includes('diferir') ||
+        lower.includes('pasar a cuotas') ||
+        /pasar\s+a\s+\d+\s+cuotas/.test(lower) ||
+        /diferir\s+a\s+\d+\s+cuotas/.test(lower) ||
+        lower.includes('una sola cuota') ||
+        lower.includes('a 1 cuota') ||
+        lower.includes('numero de cuotas') ||
+        lower.includes('financiacion de mi compra')));
 
   if (isDeferredPurchase) {
     return {
@@ -4878,7 +5953,14 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     };
   }
 
-  // 8.7 INFORMACIÓN Y DOCUMENTOS: Extractos, saldos y fechas de corte
+  // 8.7 INFORMACIÓN Y DOCUMENTOS: Extractos, detalle de transacciones, consolidación y fechas de corte
+  const isCardChargeClarificationOverride =
+    isCardPrimary &&
+    (lower.includes('aclaracion del valor') ||
+      lower.includes('valor total facturado') ||
+      lower.includes('conceptos facturados') ||
+      lower.includes('aclaracion de la deuda'));
+
   const isStatementIssue =
     lower.includes('diferencia en extracto') ||
     lower.includes('saldo en extracto') ||
@@ -4887,21 +5969,30 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     lower.includes('fecha de corte') ||
     lower.includes('fecha limite de pago') ||
     lower.includes('extracto de mi tarjeta') ||
-    lower.includes('copia de extracto');
+    lower.includes('copia de extracto') ||
+    lower.includes('detalle de transacciones') ||
+    lower.includes('detalle de mis transacciones') ||
+    lower.includes('detalle de las transacciones') ||
+    lower.includes('consolidacion de transacciones') ||
+    lower.includes('consolidacion y detalle') ||
+    lower.includes('consolidacion de movimientos') ||
+    lower.includes('relacion de transacciones') ||
+    lower.includes('relacion de movimientos') ||
+    (lower.includes('detalle de movimientos') && !isCardChargeClarificationOverride);
 
   if (isStatementIssue) {
-    const prodDesc = detectedProduct !== 'NO ESPECIFICADO' ? ` de ${detectedProduct.toLowerCase()}` : '';
+    const prodDesc = effectiveProduct !== 'NO ESPECIFICADO' ? ` de ${effectiveProduct.toLowerCase()}` : '';
     return {
       expediente,
       categoria_principal: 'INFORMACIÓN Y DOCUMENTOS',
       subcategoria: 'EXTRACTOS Y DOCUMENTOS',
-      resumen_requerimiento: generateConciseSummary(rawText, 'INFORMACIÓN Y DOCUMENTOS', 'EXTRACTOS Y DOCUMENTOS', detectedProduct, `Cliente reporta diferencia o consulta extracto${prodDesc}.`),
-      intencion_cliente: 'Aclaración de movimientos en extracto o fechas de facturación',
+      resumen_requerimiento: generateConciseSummary(rawText, 'INFORMACIÓN Y DOCUMENTOS', 'EXTRACTOS Y DOCUMENTOS', effectiveProduct, `Cliente solicita extracto, consolidación o detalle de movimientos${prodDesc}.`),
+      intencion_cliente: 'Consulta o entrega de extractos, detalle de movimientos o fechas de facturación',
       confianza: 96,
       requiere_revision_humana: false,
-      producto_detectado: detectedProduct,
-      problema_principal: `Diferencia de saldo o consulta de extracto${prodDesc}`,
-      solicitud_cliente: 'Aclaración de saldos y envío de extractos actualizados',
+      producto_detectado: effectiveProduct,
+      problema_principal: `Solicitud de extracto, consolidación o detalle de transacciones${prodDesc}`,
+      solicitud_cliente: 'Entrega de extractos, detalle de movimientos o aclaración de fechas',
       evidencia_textual: rawText.slice(0, 100)
     };
   }
@@ -4946,7 +6037,7 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     };
   }
 
-  // 8.10 TARJETAS: Plástico, entrega, reposición, renovación y bloqueo/desbloqueo
+  // 8.10 TARJETAS: Plástico, entrega, reposición, renovación, no migrada/expedida y bloqueo/desbloqueo
   if (
     lower.includes('entrega de tarjeta') ||
     lower.includes('envio de tarjeta') ||
@@ -4973,19 +6064,40 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     lower.includes('desbloquear la tarjeta') ||
     lower.includes('desbloqueo de tarjeta') ||
     lower.includes('tarjeta bloqueada') ||
-    lower.includes('plastico')
+    lower.includes('plastico') ||
+    (isCardPrimary &&
+      (lower.includes('no fue migrada') ||
+        lower.includes('no migrada') ||
+        lower.includes('no ha sido migrada') ||
+        lower.includes('no me migraron') ||
+        lower.includes('no fue expedida') ||
+        lower.includes('no expedida') ||
+        lower.includes('no ha sido expedida') ||
+        lower.includes('sin expedir') ||
+        lower.includes('sigo sin recibirla') ||
+        lower.includes('no la he recibido') ||
+        lower.includes('sin recibir mi tarjeta') ||
+        lower.includes('no ha llegado la tarjeta') ||
+        lower.includes('no ha llegado mi tarjeta') ||
+        lower.includes('quedo inhabilitada') ||
+        lower.includes('tarjeta inhabilitada') ||
+        lower.includes('inhabilitada') ||
+        lower.includes('desbloqueo') ||
+        lower.includes('desbloquear') ||
+        lower.includes('bloqueada') ||
+        lower.includes('rechazada al intentar pagar')))
   ) {
     return {
       expediente,
       categoria_principal: 'TARJETAS',
       subcategoria: 'PLÁSTICO Y BLOQUEO',
-      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'PLÁSTICO Y BLOQUEO', detectedProduct, `Cliente solicita gestión física, entrega, bloqueo o reposición de tarjeta.`),
-      intencion_cliente: 'Gestión física de plástico, entrega, renovación, bloqueo o reposición',
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'PLÁSTICO Y BLOQUEO', effectiveProduct, `Cliente solicita gestión física, entrega, expedición, bloqueo o reposición de tarjeta.`),
+      intencion_cliente: 'Gestión física de plástico, entrega, expedición, renovación, bloqueo o reposición',
       confianza: 95,
       requiere_revision_humana: false,
-      producto_detectado: detectedProduct !== 'NO ESPECIFICADO' ? detectedProduct : 'TARJETA DE CRÉDITO',
-      problema_principal: 'Novedad con plástico de tarjeta (entrega, renovación, deterioro o bloqueo)',
-      solicitud_cliente: 'Envío, reposición, bloqueo o desbloqueo del plástico de tarjeta',
+      producto_detectado: effectiveProduct !== 'NO ESPECIFICADO' ? effectiveProduct : 'TARJETA DE CRÉDITO',
+      problema_principal: 'Novedad con plástico de tarjeta (entrega, expedición, deterioro o bloqueo)',
+      solicitud_cliente: 'Envío, expedición, reposición, bloqueo o desbloqueo del plástico de tarjeta',
       evidencia_textual: rawText.slice(0, 100)
     };
   }
@@ -5009,13 +6121,61 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
       expediente,
       categoria_principal: 'TARJETAS',
       subcategoria: 'MILLAS Y PROGRAMAS DE LEALTAD',
-      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'MILLAS Y PROGRAMAS DE LEALTAD', detectedProduct, `Cliente reclama acumulación o canje de millas LATAM y puntos de tarjeta.`),
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'MILLAS Y PROGRAMAS DE LEALTAD', effectiveProduct, `Cliente reclama acumulación o canje de millas LATAM y puntos de tarjeta.`),
       intencion_cliente: 'Gestión o reclamo sobre millas LATAM, puntos o programa de lealtad',
       confianza: 96,
       requiere_revision_humana: false,
-      producto_detectado: detectedProduct !== 'NO ESPECIFICADO' ? detectedProduct : 'TARJETA DE CRÉDITO',
+      producto_detectado: effectiveProduct !== 'NO ESPECIFICADO' ? effectiveProduct : 'TARJETA DE CRÉDITO',
       problema_principal: 'Acumulación, vinculación o redención de millas LATAM y puntos del programa de lealtad',
       solicitud_cliente: 'Acreditación o gestión de millas LATAM, socio LATAM o puntos del programa',
+      evidencia_textual: rawText.slice(0, 100)
+    };
+  }
+
+  // 8.11b TARJETAS: Aclaración de compras, cobros, cargos o deuda en Tarjeta de Crédito sin fraude
+  const isCardClarificationNoFraud =
+    isCardPrimary &&
+    !lower.includes('actualiz') &&
+    !lower.includes('paz y salvo') &&
+    !lower.includes('certificad') &&
+    !lower.includes('copia de contrato') &&
+    !lower.includes('copia del contrato') &&
+    !lower.includes('app') &&
+    !lower.includes('banca virtual') &&
+    !lower.includes('token') &&
+    !lower.includes('clave') &&
+    (lower.includes('aclaracion') ||
+      lower.includes('aclarar') ||
+      lower.includes('no entiendo') ||
+      lower.includes('no conozco la procedencia') ||
+      lower.includes('tengo dudas') ||
+      lower.includes('dudas con la deuda') ||
+      lower.includes('explicacion')) &&
+    (lower.includes('compra') ||
+      lower.includes('compras') ||
+      lower.includes('cobro') ||
+      lower.includes('cobros') ||
+      lower.includes('cargo') ||
+      lower.includes('cargos') ||
+      lower.includes('ajuste') ||
+      lower.includes('deuda') ||
+      lower.includes('facturad') ||
+      lower.includes('saldo') ||
+      lower.includes('movimiento') ||
+      lower.includes('transaccion'));
+
+  if (isCardClarificationNoFraud) {
+    return {
+      expediente,
+      categoria_principal: 'TARJETAS',
+      subcategoria: 'COMPRAS Y DEVOLUCIONES',
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'COMPRAS Y DEVOLUCIONES', 'TARJETA DE CRÉDITO', `Cliente solicita aclaración sobre compras, cobros o deuda facturada en su tarjeta de crédito.`),
+      intencion_cliente: 'Aclaración de cargos, compras o deuda facturada en tarjeta de crédito',
+      confianza: 92,
+      requiere_revision_humana: false,
+      producto_detectado: 'TARJETA DE CRÉDITO',
+      problema_principal: 'Solicitud de aclaración de cobros, ajustes o deuda en tarjeta de crédito',
+      solicitud_cliente: 'Aclaración detallada de los conceptos, compras o cargos facturados en la tarjeta',
       evidencia_textual: rawText.slice(0, 100)
     };
   }
@@ -5043,31 +6203,60 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     lower.includes('paz y salvo') ||
     lower.includes('certificacion') ||
     lower.includes('certificado') ||
+    lower.includes('constancia bancaria') ||
+    lower.includes('referencia bancaria') ||
     lower.includes('copia de contrato') ||
     lower.includes('copia de mi contrato') ||
     lower.includes('copia del contrato') ||
+    lower.includes('copia de escritura') ||
+    lower.includes('copia de la escritura') ||
     lower.includes('copia pagare') ||
     lower.includes('copia de pagare') ||
     lower.includes('copia del pagare') ||
     lower.includes('extracto') ||
     lower.includes('solicito informacion sobre mi credito') ||
     lower.includes('solicito informacion de mi credito') ||
-    lower.includes('informacion sobre como funciona')
+    lower.includes('informacion sobre como funciona') ||
+    payCtx.esConsultaInformativaPago
   ) {
-    const isDocOrContract = lower.includes('contrato') || lower.includes('extracto') || lower.includes('pagare');
+    const isDocOrContract =
+      lower.includes('contrato') ||
+      lower.includes('extracto') ||
+      lower.includes('pagare') ||
+      lower.includes('escritura');
     const sub = isDocOrContract ? 'EXTRACTOS Y DOCUMENTOS' : 'CERTIFICADOS Y PAZ Y SALVO';
-    const intencion = isDocOrContract ? 'Solicitud de copia de contrato o documento contractual' : 'Solicitud de emisión o envío de documentos bancarios o certificaciones';
+    const intencion = payCtx.esConsultaInformativaPago
+      ? 'Consulta informativa sobre canales, fechas límite o pago mínimo'
+      : isDocOrContract
+        ? 'Solicitud de copia de contrato o documento contractual'
+        : 'Solicitud de emisión o envío de documentos bancarios o certificaciones';
     return {
       expediente,
       categoria_principal: 'INFORMACIÓN Y DOCUMENTOS',
       subcategoria: sub,
-      resumen_requerimiento: generateConciseSummary(rawText, 'INFORMACIÓN Y DOCUMENTOS', sub, detectedProduct, `Cliente solicita expedición de ${sub.toLowerCase()} o información documental.`),
+      resumen_requerimiento: generateConciseSummary(
+        rawText,
+        'INFORMACIÓN Y DOCUMENTOS',
+        sub,
+        detectedProduct,
+        payCtx.esConsultaInformativaPago
+          ? 'Cliente solicita información sobre canales de pago, fecha límite o valor del pago mínimo.'
+          : `Cliente solicita expedición de ${sub.toLowerCase()} o información documental.`
+      ),
       intencion_cliente: intencion,
       confianza: 96,
       requiere_revision_humana: false,
       producto_detectado: detectedProduct,
-      problema_principal: isDocOrContract ? 'Solicitud de copia de contrato o documento' : 'Expedición de certificado bancario o paz y salvo',
-      solicitud_cliente: isDocOrContract ? 'Envío de copia del contrato o soporte documental' : 'Envío del certificado o documento solicitado',
+      problema_principal: payCtx.esConsultaInformativaPago
+        ? 'Consulta informativa sobre canales de pago, fecha límite o valor del pago mínimo'
+        : isDocOrContract
+          ? 'Solicitud de copia de contrato o documento'
+          : 'Expedición de certificado bancario o paz y salvo',
+      solicitud_cliente: payCtx.esConsultaInformativaPago
+        ? 'Orientación informativa sobre canales de pago y condiciones de facturación'
+        : isDocOrContract
+          ? 'Envío de copia del contrato o soporte documental'
+          : 'Envío del certificado o documento solicitado',
       evidencia_textual: rawText.slice(0, 100)
     };
   }
@@ -5103,8 +6292,30 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
   }
 
   // 8.15 CANALES DIGITALES: Falla o acceso
-  if (lower.includes('app') || lower.includes('portal') || lower.includes('banca virtual') || lower.includes('token') || lower.includes('otp') || lower.includes('clave') || lower.includes('usuario')) {
-    const isTechGlitch = lower.includes('falla') || lower.includes('pantalla') || lower.includes('caida') || lower.includes('error');
+  if (
+    lower.includes('app') ||
+    lower.includes('portal') ||
+    lower.includes('banca virtual') ||
+    lower.includes('sucursal virtual') ||
+    lower.includes('plataforma digital') ||
+    lower.includes('pagina web') ||
+    lower.includes('token') ||
+    lower.includes('otp') ||
+    lower.includes('clave') ||
+    lower.includes('usuario') ||
+    lower.includes('no me deja entrar') ||
+    lower.includes('no me deja ingresar') ||
+    lower.includes('no puedo entrar') ||
+    lower.includes('no puedo ingresar')
+  ) {
+    const isTechGlitch =
+      lower.includes('falla') ||
+      lower.includes('pantalla') ||
+      lower.includes('caida') ||
+      lower.includes('error') ||
+      lower.includes('no carga') ||
+      lower.includes('se traba') ||
+      lower.includes('se congela');
     const sub = isTechGlitch ? 'FALLAS TECNOLÓGICAS' : 'BANCA MÓVIL Y VIRTUAL';
     return {
       expediente,
@@ -5114,7 +6325,7 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
       intencion_cliente: 'Dificultad de acceso, bloqueo o falla operativa en canal digital',
       confianza: 95,
       requiere_revision_humana: false,
-      producto_detectado: detectedProduct,
+      producto_detectado: detectedProduct !== 'NO ESPECIFICADO' ? detectedProduct : 'CANALES DIGITALES',
       problema_principal: 'Acceso o falla en canal digital bancario',
       solicitud_cliente: 'Desbloqueo de credenciales o solución a falla técnica',
       evidencia_textual: rawText.slice(0, 100)
@@ -5138,8 +6349,11 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
     };
   }
 
-  // 8.17 PAGOS / ABONOS GENERALES
-  if (lower.includes('pago') || lower.includes('pague') || lower.includes('pagad') || lower.includes('abono') || lower.includes('abone') || lower.includes('consignacion') || lower.includes('recaudo')) {
+  // 8.17 PAGOS / ABONOS GENERALES (excluyendo consultas informativas, comercios/reembolsos y nómina no descontada)
+  if (
+    !hasCommerceOrNonPaymentExclusion &&
+    (lower.includes('pago') || lower.includes('pague') || lower.includes('pagad') || lower.includes('abono') || lower.includes('abone') || lower.includes('consignacion') || lower.includes('recaudo'))
+  ) {
     const subGeneral =
       lower.includes('debito automatico') || lower.includes('domiciliacion')
         ? 'DÉBITOS AUTOMÁTICOS'
@@ -5150,14 +6364,14 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
       expediente,
       categoria_principal: 'PAGOS / ABONOS',
       subcategoria: subGeneral,
-      resumen_requerimiento: generateConciseSummary(rawText, 'PAGOS / ABONOS', subGeneral, detectedProduct, `Cliente solicita gestión de ${subGeneral.toLowerCase()}.`),
+      resumen_requerimiento: generateConciseSummary(rawText, 'PAGOS / ABONOS', subGeneral, effectiveProduct, `Cliente solicita gestión de ${subGeneral.toLowerCase()}.`),
       intencion_cliente: 'Aplicación o validación de pago o abono realizado',
-      confianza: 95,
+      confianza: effectiveProduct !== 'NO ESPECIFICADO' ? 92 : 78,
       requiere_revision_humana: false,
-      producto_detectado: detectedProduct,
+      producto_detectado: effectiveProduct,
       problema_principal: 'Aplicación o gestión de pago o abono a producto',
-      solicitud_cliente: 'Aplicación y reflejo del pago en el saldo',
-      evidencia_textual: rawText.slice(0, 100)
+      solicitud_cliente: 'Verificar la recepción y aplicación del pago en el saldo del producto',
+      evidencia_textual: payCtx.evidenciaPago
     };
   }
 
@@ -5179,32 +6393,62 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
   }
 
   // 8.19 SERVICIO / ATENCIÓN
-  if (
-    lower.includes('atencion') ||
-    lower.includes('servicio') ||
-    lower.includes('asesor') ||
-    lower.includes('sucursal') ||
-    lower.includes('oficina') ||
+  const isServiceDelay =
     lower.includes('demora') ||
     lower.includes('sin respuesta') ||
     lower.includes('no me responden') ||
+    lower.includes('no responden') ||
+    lower.includes('esperando respuesta') ||
+    lower.includes('sigo esperando respuesta') ||
+    lower.includes('nadie me contesta') ||
+    lower.includes('no me contestan') ||
+    lower.includes('no me han contestado') ||
+    lower.includes('sin contestacion') ||
+    lower.includes('no dan respuesta') ||
+    lower.includes('no han respondido') ||
+    lower.includes('no he recibido respuesta') ||
+    lower.includes('no me han dado respuesta') ||
+    lower.includes('sin darme respuesta') ||
+    lower.includes('tiempo de respuesta') ||
+    lower.includes('plazo vencido') ||
+    lower.includes('vencido el plazo') ||
+    lower.includes('dias esperando');
+
+  const isServiceAttentionOrPriorResponse =
+    lower.includes('atencion') ||
+    lower.includes('servicio') ||
+    lower.includes('asesor') ||
+    lower.includes('funcionario') ||
+    lower.includes('sucursal') ||
+    lower.includes('oficina') ||
     lower.includes('mal trato') ||
+    lower.includes('mal servicio') ||
+    lower.includes('mala atencion') ||
+    lower.includes('pesima atencion') ||
+    lower.includes('pesimo servicio') ||
+    lower.includes('groser') ||
+    lower.includes('mala orientacion') ||
     lower.includes('felicit') ||
-    lower.includes('agradec')
-  ) {
-    const isTime = lower.includes('tiempo') || lower.includes('demora') || lower.includes('plazo') || lower.includes('sin respuesta') || lower.includes('no me responden');
+    lower.includes('agradec') ||
+    lower.includes('no estoy conforme con la respuesta') ||
+    lower.includes('no estoy conforme con la solucion') ||
+    lower.includes('inconformidad con la respuesta') ||
+    lower.includes('desacuerdo con la respuesta');
+
+  if (isServiceDelay || isServiceAttentionOrPriorResponse) {
+    const isTime = isServiceDelay || lower.includes('tiempo') || lower.includes('plazo');
     const sub = isTime ? 'TIEMPOS DE RESPUESTA' : 'ATENCIÓN ASESOR Y SUCURSAL';
     return {
       expediente,
       categoria_principal: 'SERVICIO / ATENCIÓN',
       subcategoria: sub,
-      resumen_requerimiento: generateConciseSummary(rawText, 'SERVICIO / ATENCIÓN', sub, detectedProduct, `Cliente reporta asunto de atención al cliente o tiempos de respuesta.`),
-      intencion_cliente: 'Gestión sobre calidad de atención o tiempos de respuesta',
+      resumen_requerimiento: generateConciseSummary(rawText, 'SERVICIO / ATENCIÓN', sub, detectedProduct, isTime ? `Cliente reporta demora o falta de respuesta a solicitud previa.` : `Cliente reporta inconformidad con atención o respuesta brindada.`),
+      intencion_cliente: isTime ? 'Obtención de respuesta oportuna frente a solicitud en demora' : 'Gestión sobre calidad de atención o inconformidad con respuesta previa',
       confianza: 92,
       requiere_revision_humana: false,
       producto_detectado: detectedProduct,
-      problema_principal: 'Calidad de atención o demora en trámite',
-      solicitud_cliente: 'Respuesta oportuna y seguimiento en servicio',
+      problema_principal: isTime ? 'Demora o falta de respuesta a solicitud previa' : 'Calidad de atención en canal/oficina o inconformidad con respuesta anterior',
+      solicitud_cliente: isTime ? 'Respuesta oportuna y seguimiento a solicitud pendiente' : 'Revisión de la atención o solución entregada al cliente',
       evidencia_textual: rawText.slice(0, 100)
     };
   }
@@ -5249,22 +6493,28 @@ export function classifyPQRDeterministic(record: PQRInputRecord): PQRClassificat
   }
 
   // =========================================================================
-  // PRIORIDAD 9: CASO ATÍPICO LEGÍTIMO (OTRAS)
-  // Con texto explicativo suficiente que no encaja en la operativa estándar
+  // PRIORIDAD 9: CASO ATÍPICO LEGÍTIMO O NO INTERPRETABLE (OTRAS)
+  // Conserva la descripción original completa como evidencia y diferencia
+  // casos genuinamente atípicos vs. relatos no interpretables con certeza.
   // =========================================================================
   if (cleanAlpha.length >= 25) {
+    const otrasDetail = buildConcreteOtrasReason(rawText, detectedProduct);
     return {
       expediente,
       categoria_principal: 'OTRAS',
       subcategoria: 'CASOS ATÍPICOS',
-      resumen_requerimiento: generateConciseSummary(rawText, 'OTRAS', 'CASOS ATÍPICOS', detectedProduct, `Cliente presenta solicitud particular clasificada como caso atípico.`),
-      intencion_cliente: 'Requerimiento particular no encasillado en categorías operativas estándar',
-      confianza: 85,
-      requiere_revision_humana: false,
+      resumen_requerimiento: otrasDetail.resumen,
+      intencion_cliente: otrasDetail.problema,
+      confianza: otrasDetail.esNoInterpretable ? 45 : 82,
+      requiere_revision_humana: otrasDetail.esNoInterpretable,
+      ...(otrasDetail.motivoRevision ? { motivo_de_revision: otrasDetail.motivoRevision } : {}),
       producto_detectado: detectedProduct,
-      problema_principal: 'Requerimiento bancario atípico con información detallada',
-      solicitud_cliente: 'Gestión individual del caso según descripción provista',
-      evidencia_textual: rawText.slice(0, 100)
+      problema_principal: otrasDetail.problema,
+      solicitud_cliente: otrasDetail.esNoInterpretable
+        ? 'Requiere aclaración del cliente o revisión manual para identificar producto y solicitud concreta'
+        : otrasDetail.resumen,
+      evidencia_textual: rawText.trim(),
+      motivo_permanencia_otras: otrasDetail.motivo
     };
   }
 
@@ -5588,26 +6838,52 @@ export function validateClassificationConsistency(
     }
   }
 
-  // 8.5 PRIORITY PRODUCT GUARD: Credit Card (TC) NEVER allowed in CRÉDITOS / CARTERA,
-  // and STRICT CRÉDITOS / CARTERA > REVERSIÓN Guard.
+  // 8.5 PRIORITY PRODUCT GUARD (REGLA A + REGLA B):
+  // Credit Card (TC) NEVER allowed in CRÉDITOS / CARTERA, and STRICT 3-condition REVERSIÓN guard.
   const isCarteraCategory =
     activeResult.categoria_principal === 'CRÉDITOS / CARTERA' ||
     activeResult.categoria_principal === 'CARTERA / CRÉDITOS';
 
   if (isCarteraCategory) {
-    const isCardCase = isCreditCardPrimaryContext(
+    const prodCheck = analizarProductoTarjetaVsCartera(
       rawText,
       record.submotivo_original || record.resumen_original || '',
       activeResult.producto_detectado || record.producto_original
     );
 
-    if (isCardCase) {
+    if (prodCheck.esAmbiguo) {
+      return {
+        ...activeResult,
+        categoria_principal: 'REVISIÓN HUMANA',
+        subcategoria: 'INFORMACIÓN INSUFICIENTE',
+        confianza: 45,
+        requiere_revision_humana: true,
+        motivo_de_revision:
+          'El expediente menciona tarjeta de crédito y cartera/crédito sin precisar sobre cuál producto se solicita la acción.',
+        existe_inconsistencia: 'SI',
+        motivo_inconsistencia:
+          'Regla A: ambigüedad entre tarjeta de crédito y cartera; enviado a Revisión humana.'
+      };
+    }
+
+    if (esTarjetaCredito(rawText, record.submotivo_original || record.resumen_original || '', activeResult.producto_detectado || record.producto_original)) {
       let correctedCat = 'PAGOS / ABONOS';
       let correctedSub = 'APLICACIÓN DE PAGO';
 
-      if (lower.includes('interes') || lower.includes('intereses')) {
+      if (
+        lower.includes('debito automatico') ||
+        lower.includes('debitaron automaticamente') ||
+        lower.includes('debitado automaticamente') ||
+        lower.includes('domiciliacion')
+      ) {
+        correctedCat = 'PAGOS / ABONOS';
+        correctedSub = 'DÉBITOS AUTOMÁTICOS';
+      } else if (lower.includes('interes') || lower.includes('intereses')) {
         correctedCat = 'COMISIONES Y COBROS';
         correctedSub = 'INTERESES';
+      } else if (lower.includes('comision') || lower.includes('tarifa')) {
+        correctedCat = 'COMISIONES Y COBROS';
+        correctedSub = 'COMISIONES Y TARIFAS';
       } else if (
         lower.includes('compra') ||
         lower.includes('comercio') ||
@@ -5643,11 +6919,11 @@ export function validateClassificationConsistency(
         producto_detectado: 'TARJETA DE CRÉDITO',
         existe_inconsistencia: 'SI',
         motivo_inconsistencia:
-          'Regla de protección TARJETA DE CRÉDITO: un caso de tarjeta de crédito no puede clasificarse en CRÉDITOS / CARTERA.'
+          'Regla A (protección TARJETA DE CRÉDITO): un caso de tarjeta de crédito no puede clasificarse en CRÉDITOS / CARTERA.'
       };
     }
 
-    if (activeResult.subcategoria === 'REVERSIÓN') {
+    if (activeResult.subcategoria === 'REVERSIÓN' && !cumpleReglaBReversionCartera(rawText, record.submotivo_original || record.resumen_original || '', activeResult.producto_detectado || record.producto_original)) {
       const violatesUnappliedOrTracking =
         lower.includes('no aparece aplicado') ||
         lower.includes('no aparece reflejado') ||
@@ -5663,26 +6939,30 @@ export function validateClassificationConsistency(
         lower.includes('rastrear') ||
         lower.includes('rastreo') ||
         lower.includes('donde quedo aplicado') ||
+        lower.includes('donde quedo el pago') ||
         lower.includes('validar donde quedo');
 
       const violatesReliquidacionSaldo =
-        (lower.includes('reliquidacion') ||
-          lower.includes('reliquidar') ||
-          lower.includes('aclaracion de saldo') ||
-          lower.includes('aclarar saldo') ||
-          lower.includes('ajuste de saldo') ||
-          lower.includes('ajuste en el saldo')) &&
-        !hasExpressCarteraReversionRequest(rawText);
+        lower.includes('reliquidacion') ||
+        lower.includes('reliquidar') ||
+        lower.includes('aclaracion de saldo') ||
+        lower.includes('aclarar saldo') ||
+        lower.includes('ajuste de saldo') ||
+        lower.includes('ajuste en el saldo');
 
       const violatesReaplicacionOrTraslado =
-        (lower.includes('reaplicar') ||
-          lower.includes('reaplicacion') ||
-          lower.includes('corregir la aplicacion') ||
-          lower.includes('trasladar el pago') ||
-          lower.includes('trasladar un pago') ||
-          lower.includes('entre obligaciones')) &&
-        !lower.includes('vuelva a mi cuenta') &&
-        !lower.includes('regrese a mi cuenta');
+        lower.includes('reaplicar') ||
+        lower.includes('reaplicacion') ||
+        lower.includes('corregir la aplicacion') ||
+        lower.includes('trasladar el pago') ||
+        lower.includes('trasladar un pago') ||
+        lower.includes('entre obligaciones');
+
+      const violatesHistorico =
+        lower.includes('historico de pago') ||
+        lower.includes('historial de pago') ||
+        lower.includes('certificacion de pago') ||
+        lower.includes('certificado de pago');
 
       if (violatesUnappliedOrTracking) {
         return {
@@ -5691,7 +6971,7 @@ export function validateClassificationConsistency(
           subcategoria: 'APLICACIÓN DE PAGO',
           existe_inconsistencia: 'SI',
           motivo_inconsistencia:
-            'Regla REVERSIÓN: un pago no aplicado, no reflejado o por rastrear corresponde a PAGOS / ABONOS > APLICACIÓN DE PAGO.'
+            'Regla B REVERSIÓN: un pago no aplicado, no reflejado o por rastrear corresponde a PAGOS / ABONOS > APLICACIÓN DE PAGO.'
         };
       }
 
@@ -5702,7 +6982,7 @@ export function validateClassificationConsistency(
           subcategoria: 'REAPLICACIONES',
           existe_inconsistencia: 'SI',
           motivo_inconsistencia:
-            'Regla REVERSIÓN: corregir la aplicación o trasladar un pago entre obligaciones corresponde a REAPLICACIONES.'
+            'Regla B REVERSIÓN: corregir la aplicación o trasladar un pago entre obligaciones corresponde a REAPLICACIONES.'
         };
       }
 
@@ -5713,20 +6993,29 @@ export function validateClassificationConsistency(
           subcategoria: 'ESTADO DE OBLIGACIÓN / SALDOS',
           existe_inconsistencia: 'SI',
           motivo_inconsistencia:
-            'Regla REVERSIÓN: solicitudes de reliquidación o aclaración/ajuste de saldo corresponden a ESTADO DE OBLIGACIÓN / SALDOS.'
+            'Regla B REVERSIÓN: solicitudes de reliquidación o aclaración/ajuste de saldo corresponden a ESTADO DE OBLIGACIÓN / SALDOS.'
         };
       }
 
-      if (!hasExpressCarteraReversionRequest(rawText)) {
+      if (violatesHistorico) {
         return {
           ...activeResult,
-          categoria_principal: 'PAGOS / ABONOS',
-          subcategoria: 'APLICACIÓN DE PAGO',
+          categoria_principal: 'CRÉDITOS / CARTERA',
+          subcategoria: 'HISTÓRICO DE PAGO',
           existe_inconsistencia: 'SI',
           motivo_inconsistencia:
-            'Regla REVERSIÓN: no hay solicitud expresa de reversar o devolver un pago ya aplicado a cartera; se reclasifica a APLICACIÓN DE PAGO.'
+            'Regla B REVERSIÓN: solicitudes de historial o certificación de pagos corresponden a HISTÓRICO DE PAGO.'
         };
       }
+
+      return {
+        ...activeResult,
+        categoria_principal: 'PAGOS / ABONOS',
+        subcategoria: 'APLICACIÓN DE PAGO',
+        existe_inconsistencia: 'SI',
+        motivo_inconsistencia:
+          'Regla B REVERSIÓN: no cumple las tres condiciones obligatorias (cartera + pago/débito realizado + solicitud expresa de reversar o devolver); se reclasifica a APLICACIÓN DE PAGO.'
+      };
     }
   }
 
@@ -5920,6 +7209,28 @@ export function generatePropuestaRespuesta(
     return 'Se atiende su requerimiento sobre los cobros de seguros asociados a su producto; se propone validar las condiciones de suscripción de la póliza y emitir la aclaración correspondiente.';
   }
 
+  // 3.85 PAGOS / ABONOS (verificaciones por canal y producto sin afirmar validaciones no realizadas ni asumir recepción)
+  if (cat.includes('PAGOS') || cat.includes('ABONOS')) {
+    const payCtxResp = analyzePaymentContext(desc, '', producto);
+    const canalTxt = payCtxResp.canal !== 'No especificado' ? ` a través de ${payCtxResp.canal.toLowerCase()}` : '';
+    if (sub.includes('DEBITOS AUTOMATICOS')) {
+      return `Se acusa recibo de su requerimiento sobre el débito automático${prodLabel}; se propone verificar el estado de la inscripción, los débitos programados y gestionar la activación, cancelación o ajuste según corresponda.`;
+    }
+    if (sub.includes('RECAUDOS')) {
+      return `Se atiende su reporte sobre el pago de convenio o servicio${canalTxt}; se propone verificar el soporte de la transacción en el canal de recaudo y confirmar su acreditación ante la entidad convenida.`;
+    }
+    if (payCtxResp.canal === 'Descuento de nómina') {
+      return `Se acusa recibo de su reporte sobre el descuento de nómina manifestado${prodLabel}; se propone validar con el área de recaudos de libranza si los recursos fueron remitidos por el empleador y verificar su aplicación en la obligación.`;
+    }
+    if (payCtxResp.esPagoParcial) {
+      return `Se atiende su reporte sobre la diferencia entre el valor pagado y el aplicado${prodLabel}${canalTxt}; se propone conciliar el soporte del pago frente a los movimientos registrados y verificar la aplicación del saldo pendiente.`;
+    }
+    if (payCtxResp.esPagoReversadoInesperado) {
+      return `Se acusa recibo de su reporte sobre el pago reversado${prodLabel}${canalTxt}; se propone verificar el motivo operativo de la reversión en el canal de origen y validar la procedencia de su aplicación en la obligación.`;
+    }
+    return `Se acusa recibo de su reporte sobre el pago manifestado${prodLabel}${canalTxt}; se propone verificar la recepción de los recursos según el canal y soporte informado y validar su correcta aplicación en el saldo del producto.`;
+  }
+
   // 3.9 TARJETAS DE CRÉDITO
   if (cat.includes('TARJETA')) {
     return `Se atiende la reclamación del cliente sobre su tarjeta de crédito respecto a ${problema || subcat.toLowerCase()}; se propone revisar los movimientos y condiciones del producto para emitir la orientación oportuna.`;
@@ -6001,8 +7312,14 @@ export function buildPQRSAnalysis(
     producto_detectado: validated.producto_detectado,
     problema_principal: validated.problema_principal || shortSummary,
     solicitud_cliente: validated.solicitud_cliente || validated.intencion_cliente || shortSummary,
-    evidencia_textual: validated.evidencia_textual || record.descripcion_original.slice(0, 100),
-    evidencia_clasificacion: validated.evidencia_textual || record.descripcion_original.slice(0, 100),
+    evidencia_textual:
+      catPrincipal === 'OTRAS' && (record.descripcion_original || '').trim().length > 0
+        ? record.descripcion_original.trim()
+        : validated.evidencia_textual || record.descripcion_original.slice(0, 100),
+    evidencia_clasificacion:
+      catPrincipal === 'OTRAS' && (record.descripcion_original || '').trim().length > 0
+        ? record.descripcion_original.trim()
+        : validated.evidencia_textual || record.descripcion_original.slice(0, 100),
     tipo_pqr: catPrincipal === 'INFORMACIÓN Y DOCUMENTOS' ? 'PETICIÓN' : catPrincipal === 'SERVICIO / ATENCIÓN' ? 'QUEJA' : 'RECLAMO',
     motivo: catPrincipal,
     submotivo: subcat,
@@ -6021,6 +7338,15 @@ export function buildPQRSAnalysis(
     estado_revision: 'PENDIENTE',
     etiquetas_informativas: getInformationalTags(record.descripcion_original),
     ...(result?.origen_clasificacion ? { origen_clasificacion: result.origen_clasificacion } : {}),
+    ...(catPrincipal === 'OTRAS'
+      ? {
+          motivo_permanencia_otras:
+            validated.motivo_permanencia_otras ||
+            result?.motivo_permanencia_otras ||
+            result?.segunda_validacion_otras?.motivo_permanencia_otras ||
+            buildConcreteOtrasReason(record.descripcion_original, validated.producto_detectado).motivo
+        }
+      : {}),
     ...(result?.segunda_validacion_otras ? { segunda_validacion_otras: result.segunda_validacion_otras } : {})
   };
 }

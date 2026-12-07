@@ -8,12 +8,13 @@ import {
 import { hashText } from '../src/services/textNormalizer';
 import { getCatalogSummary, validateCatalogPair } from '../src/services/catalog';
 import {
+  buildConcreteOtrasReason,
   classifyPQRDeterministic,
   buildPQRSAnalysis,
   consolidateBatchClassifications,
+  cumpleReglaBReversionCartera,
+  esTarjetaCredito,
   hasExplicitClassificationRule,
-  hasExpressCarteraReversionRequest,
-  isCreditCardPrimaryContext,
   normalizeCategoryName
 } from '../src/services/classifierEngine';
 import { createEmptyBatchTelemetry } from '../src/services/qualityMetricsService';
@@ -23,7 +24,7 @@ const GEMINI_EMBEDDING_MODEL = 'gemini-embedding-2';
 const GEMINI_TIMEOUT_MS = 60000;
 const GEMINI_MAX_RETRIES = 2;
 const SECOND_PASS_BATCH_SIZE = 8;
-const CACHE_SCHEMA_VERSION = 'v11-bdb-tc-vs-cartera-reversion';
+const CACHE_SCHEMA_VERSION = 'v13-bdb-control-otras-clarificacion';
 
 let aiInstance: GoogleGenAI | null = null;
 
@@ -415,14 +416,18 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
           catalogCheck.categoria !== 'CDT' || hasExplicitCDTMention(item.rec.descripcion_original);
         const tcCarteraAllowed =
           catalogCheck.categoria !== 'CRÉDITOS / CARTERA' ||
-          !isCreditCardPrimaryContext(
+          !esTarjetaCredito(
             item.rec.descripcion_original,
             item.rec.submotivo_original || item.rec.resumen_original || '',
             String(aiData?.producto_detectado || item.rec.producto_original || '')
           );
         const reversionAllowed =
           !(catalogCheck.categoria === 'CRÉDITOS / CARTERA' && catalogCheck.subcategoria === 'REVERSIÓN') ||
-          hasExpressCarteraReversionRequest(item.rec.descripcion_original);
+          cumpleReglaBReversionCartera(
+            item.rec.descripcion_original,
+            item.rec.submotivo_original || item.rec.resumen_original || '',
+            String(aiData?.producto_detectado || item.rec.producto_original || '')
+          );
 
         const canRecover =
           decision === 'RECUPERAR' &&
@@ -555,6 +560,7 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
             requiere_revision: true,
             requiere_revision_humana: 'SI',
             motivo_de_revision: motivoRevision,
+            motivo_permanencia_otras: motivoPermanencia,
             origen_clasificacion: 'CONFIRMADO_OTRAS',
             segunda_validacion_otras: segundaValidacionInfo,
             modelo_ia: GEMINI_TEXT_MODEL
@@ -610,6 +616,7 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
           requiere_revision: true,
           requiere_revision_humana: 'SI',
           motivo_de_revision: motivoRevision,
+          motivo_permanencia_otras: initial.motivo_permanencia_otras || motivoPermanencia,
           origen_clasificacion: 'CONFIRMADO_OTRAS',
           segunda_validacion_otras: segundaValidacionInfo
         };
@@ -695,116 +702,55 @@ export async function analyzePQRSBatchWithMetrics(
 
   const prompt = `
 # MOTOR DE CLASIFICACIÓN INTELIGENTE PQRS – BANCO DE BOGOTÁ
-## VERSIÓN REFORZADA: CONTROL DE OTRAS, PRODUCTOS Y SUBCATEGORÍAS
+Clasifica cada expediente usando EXCLUSIVAMENTE el catálogo vigente (nombres exactos, mayúsculas, tildes y relación padre-hijo). No inventes, renombres ni combines categorías o subcategorías.
 
-### 1. ROL Y OBJETIVO
-Actúa como un analista experto en PQRS bancarias del Banco de Bogotá, especializado en interpretación de solicitudes, reclamaciones, productos financieros y procesos operativos.
-Tu función es identificar la intención real del cliente y clasificar cada expediente utilizando EXCLUSIVAMENTE el catálogo vigente de la aplicación.
-No te limites a buscar palabras clave. Comprende qué ocurrió, qué producto está involucrado, cuál es el inconveniente y qué espera el cliente que se resuelva.
-Objetivo principal: clasificación precisa, específica y consistente, reduciendo drásticamente los casos enviados incorrectamente a OTRAS y evitando cruces entre categorías y subcategorías.
+### MÉTODO OBLIGATORIO DE ANÁLISIS (EN ESTE ORDEN)
+PRODUCTO → HECHO O INCONVENIENTE → ACCIÓN QUE SOLICITA EL CLIENTE → CATEGORÍA Y SUBCATEGORÍA.
+- Interpreta lenguaje cotidiano, abreviaturas, errores ortográficos y textos largos (incluidos Derechos de Petición: clasifica por el trámite o problema de fondo, nunca solo por la expresión "derecho de petición").
+- Si hay varias solicitudes en el mismo expediente, prioriza la acción concreta solicitada y el impacto económico real sobre menciones informativas o palabras aisladas.
+- Menciones a Itaú, migración o traslado son solo contexto: nunca crean categoría ni justifican OTRAS; clasifica por el producto real, el inconveniente y la acción solicitada.
 
-### 2. REGLAS OBLIGATORIAS DE INTEGRIDAD DEL CATÁLOGO
-1. No inventes, renombres, combines, dividas ni elimines categorías o subcategorías.
-2. Utiliza EXCLUSIVAMENTE las combinaciones válidas del catálogo vigente que aparece abajo.
-3. Respeta exactamente los nombres, las mayúsculas, las tildes y la relación padre-hijo entre categoría principal y subcategoría.
-4. No alteres la estructura de salida ni las columnas del sistema.
-5. Si existe más de un tema en la descripción, prioriza la solicitud o inconformidad principal del cliente, no los antecedentes secundarios.
-6. Interpreta lenguaje cotidiano, redacción informal, abreviaturas, errores ortográficos, textos largos tipo Derecho de Petición y descripciones sin términos técnicos exactos.
+### REGLAS PRIORITARIAS
+1. ADJUNTOS SIN CONTEXTO / TEXTO INSUFICIENTE:
+   Si el texto solo dice "Adjunto", "Se anexa", "Ver correo", "Remito soporte", "Según documento adjunto", es vacío, ruido o menciona un producto sin problema ni solicitud -> REVISIÓN HUMANA > INFORMACIÓN INSUFICIENTE, confianza < 50 y requiere_revision_humana: true. Nunca inventes hechos, productos ni valores.
+2. FRAUDES VS. ACLARACIÓN:
+   - Asigna FRAUDES (OPERACIÓN NO RECONOCIDA o SUPLANTACIÓN O ROBO) únicamente cuando el cliente manifiesta expresamente que NO realizó, NO reconoce o NO autorizó una compra, débito, transferencia o producto, o reporta robo/clonación/suplantación.
+   - NO asignes FRAUDES solo por expresiones como "no entiendo", "no conozco la procedencia" o "solicito aclaración" si no niega haber hecho o autorizado la operación.
+3. TARJETA DE CRÉDITO (TC) VS. CRÉDITOS / CARTERA Y REVERSIÓN:
+   - Distingue siempre TARJETA DE CRÉDITO (tarjeta, TC, TDC, Visa/Mastercard/Amex/Diners, plástico, cupo, avances, compras, pago mínimo) de CRÉDITOS / CARTERA (consumo, vivienda/hipotecario, vehículo, leasing, libranza, préstamos). "Crédito" por sí solo no implica cartera.
+   - PROTECCIÓN TC: Un caso de tarjeta de crédito NUNCA va a CRÉDITOS / CARTERA (ni a REVERSIÓN), aunque mencione pagos, abonos, duplicados, reversión, devolución, intereses o saldos:
+     * Pago no reflejado/duplicado/reversión de pago de TC -> PAGOS / ABONOS > APLICACIÓN DE PAGO.
+     * Aclaración de compras, cobros, ajustes o deuda en TC (sin fraude), o devoluciones/doble cobro en comercios -> TARJETAS > COMPRAS Y DEVOLUCIONES.
+     * Extractos, consolidación o detalle de transacciones -> INFORMACIÓN Y DOCUMENTOS > EXTRACTOS Y DOCUMENTOS.
+     * Diferir/rediferir compras o número de cuotas -> TARJETAS > DIFERIDOS Y FINANCIACIÓN.
+     * Bloqueo/desbloqueo, reposición, no entrega, no migrada o no expedida -> TARJETAS > PLÁSTICO Y BLOQUEO.
+     * Aumento/disminución de cupo, límite o avances -> TARJETAS > CUPO Y AVANCES.
+     * Millas, puntos, LATAM/TuPlus -> TARJETAS > MILLAS Y PROGRAMAS DE LEALTAD.
+     * Cancelar/cerrar la tarjeta (aunque mencione condiciones/tasa como antecedente) -> PRODUCTOS > CANCELACIÓN DE PRODUCTOS (nunca CONDICIONES). Pago total de deuda sin cierre del producto -> PAGOS / ABONOS o CRÉDITOS / CARTERA.
+     * Intereses en TC -> COMISIONES Y COBROS > INTERESES; cuota de manejo (incluso tras cancelación) -> CUOTAS DE MANEJO.
+   - CRÉDITOS / CARTERA > REVERSIÓN (3 condiciones obligatorias simultáneas): (a) producto de cartera (nunca TC), (b) pago/abono/débito ya aplicado a esa obligación, y (c) solicitud expresa de reversar, anular o devolver ese dinero a su cuenta. No aplica para pago no reflejado/rastreo/duplicado sin devolución expresa/pago reversado sin solicitud del cliente (-> PAGOS / ABONOS > APLICACIÓN DE PAGO), traslado/imputación (-> REAPLICACIONES), historial (-> HISTÓRICO DE PAGO) ni reliquidación/saldo (-> ESTADO DE OBLIGACIÓN / SALDOS).
+4. PAGOS / ABONOS (TODOS LOS PRODUCTOS – SECUENCIA: PRODUCTO → MOVIMIENTO → NOVEDAD → SOLICITUD):
+   - No clasifiques por palabras aisladas ("pago", "abono", "saldo", "cuota", "reversión", "devolución", "débito", "transferencia").
+   - Distingue los estados del pago: realizado, debitado (NO asumir recibido ni aplicado), recibido, registrado, aplicado, no aplicado, parcialmente aplicado (diferencia de valor), mal aplicado, duplicado y reversado inesperadamente.
+   - Aplica PAGOS / ABONOS > APLICACIÓN DE PAGO cuando exista un pago/abono/canon/descuento de nómina efectivamente realizado o debitado para tarjeta de crédito, vivienda, consumo, vehículo, libre inversión, leasing o libranza que no fue aplicado, fue aplicado parcialmente, quedó duplicado (sin pedir devolución expresa en cartera) o fue reversado sin solicitud del cliente. Si un pago no aplicado generó intereses de mora, el problema principal es PAGOS / ABONOS > APLICACIÓN DE PAGO.
+   - NO asumas que un descuento de nómina (libranza) ya fue recibido por el banco. Si el cliente reporta que NO le realizaron el descuento de nómina, no hubo pago (-> CRÉDITOS / CARTERA > ESTADO DE OBLIGACIÓN / SALDOS). Si pide trasladar o cambiar imputación a capital/plazo/cuota de un pago ya aplicado en cartera -> CRÉDITOS / CARTERA > REAPLICACIONES.
+   - EXCLUSIONES de PAGOS / ABONOS: compras con tarjeta, compras no reconocidas (FRAUDES), devoluciones/reversiones/reembolsos de comercios o Mercado Pago (TARJETAS > COMPRAS Y DEVOLUCIONES), cashback/millas/puntos (TARJETAS > MILLAS Y PROGRAMAS DE LEALTAD), cuota de manejo, intereses/comisiones sin pago no aplicado, certificados/consultas de canales/fechas límite/pago mínimo sin pago previo (INFORMACIÓN Y DOCUMENTOS), acuerdos de pago y refinanciaciones (CRÉDITOS / CARTERA > REFINANCIACIÓN Y ACUERDOS).
+   - Si pide reversar una "operación" sin aclarar si fue un pago o una compra y no es fraude -> REVISIÓN HUMANA > INFORMACIÓN INSUFICIENTE.
+   - Si menciona varios pagos, conserva fechas y valores por separado sin sumarlos ni afirmar validaciones del banco no presentes en el texto.
+5. OTRAS REGLAS OPERATIVAS CLAVE:
+   - PSE -> PSE (conservando producto_detectado).
+   - CDT (solo con mención explícita; "cuenta" nunca es CDT) -> CDT (priorizar VISUALIZACIÓN si no puede ver el CDT en canales; distinguir PAGO vs CANCELACIÓN vs RENDIMIENTOS / INTERESES vs RENOVACIÓN vs certificados vs APERTURA).
+   - CUOTAS DE MANEJO solo para manejo/administración de tarjeta/cuenta (nunca cuotas de crédito).
+   - HONORARIOS Y GASTOS DE COBRANZA, SEGUROS, GT5, GMF (4x1000), EMBARGOS (nunca por "sin embargo"), CONDICIONES (sin cancelación de producto), CANALES DIGITALES, TRANSFERENCIAS, ACTUALIZACIÓN DE DATOS.
+   - SERVICIO / ATENCIÓN: demora o falta de respuesta -> TIEMPOS DE RESPUESTA; inconformidad con la solución de una respuesta anterior -> categoría operativa más cercana si describe producto/problema concreto, o ATENCIÓN ASESOR Y SUCURSAL si es puramente sobre la atención/respuesta (nunca confundir con TIEMPOS DE RESPUESTA).
+6. CONTROL ESTRICTO DE OTRAS:
+   OTRAS > CASOS ATÍPICOS es estrictamente residual. Úsala solo tras descartar todas las categorías operativas del catálogo cuando el texto sí describe un requerimiento completo ajeno a la operativa estándar. Nunca envíes a OTRAS por redacción informal, errores ortográficos o texto largo, y redacta problema_principal y resumen_requerimiento basados fielmente en el texto (nunca textos genéricos).
 
-### 3. CONTROL ESTRICTO DE LA CATEGORÍA OTRAS
-OTRAS (CASOS ATÍPICOS) es estrictamente residual y excepcional.
-PROHIBIDO enviar a OTRAS cuando:
-- El texto sea extenso, informal, narrativo o contenga errores ortográficos.
-- El expediente mencione un producto identificable y una petición, queja o reclamo operativo claro.
-- Se trate de un Derecho de Petición que en realidad solicita un trámite bancario específico (cancelación, reversión, pago, extracto, certificado, ajuste de cuota, etc.).
-- El cliente describa el problema con palabras cotidianas en lugar de palabras exactas del catálogo.
-Antes de asignar OTRAS, descarta exhaustivamente todas las categorías operativas del catálogo (PRODUCTOS, TARJETAS, CRÉDITOS / CARTERA, CONDICIONES, CDT, CUOTAS DE MANEJO, HONORARIOS Y GASTOS DE COBRANZA, PAGOS / ABONOS, TRANSFERENCIAS, COMISIONES Y COBROS, CANALES DIGITALES, INFORMACIÓN Y DOCUMENTOS, ACTUALIZACIÓN DE DATOS, SEGUROS, SERVICIO / ATENCIÓN, FRAUDES, PSE, GMF, GT5, EMBARGOS).
-Solo usa REVISIÓN HUMANA > INFORMACIÓN INSUFICIENTE cuando el texto sea ruido puro, esté vacío o sea genuinamente ininterpretable.
-
-### 4. REGLA PRIORITARIA: CRÉDITO/CARTERA VS. TARJETA DE CRÉDITO (TC) Y REVERSIÓN
-Antes de asignar cualquier categoría o subcategoría, determina obligatoriamente si el producto involucrado es:
-- TARJETA DE CRÉDITO (TC): tarjeta de crédito, tarjeta, TC, TDC, cupo de tarjeta, pago de tarjeta, compras con tarjeta, extracto de tarjeta, deuda de tarjeta o cualquier operación directa de este producto.
-- CRÉDITO / CARTERA: crédito de consumo, crédito de vivienda/hipotecario, crédito de vehículo, leasing, libranza u otras obligaciones de cartera.
-La palabra "crédito" por sí sola NO implica automáticamente CRÉDITOS / CARTERA (una tarjeta de crédito también es un producto de crédito). Si no queda claro el producto, no lo inventes.
-
-- REGLA DE PROTECCIÓN PARA TARJETA DE CRÉDITO:
-  Si el expediente trata de una tarjeta de crédito / TC, NUNCA lo clasifiques en CRÉDITOS / CARTERA (y NUNCA en CRÉDITOS / CARTERA > REVERSIÓN), incluso si menciona reversión de pagos, devolución de dinero, reintegro, abonos, pagos duplicados, pagos no aplicados, saldos pendientes, ajustes de deuda, intereses, cobros o compras no reconocidas. Conserva producto_detectado: "TARJETA DE CRÉDITO" y usa la categoría/subcategoría correspondiente del catálogo vigente (ej.: PAGOS / ABONOS > APLICACIÓN DE PAGO para pagos no reflejados/duplicados/reversión de pago de TC; TARJETAS > COMPRAS Y DEVOLUCIONES para devolución de compras o cobros a la tarjeta; COMISIONES Y COBROS > INTERESES para intereses cobrados en la tarjeta; FRAUDES para compras no reconocidas; PRODUCTOS > CANCELACIÓN DE PRODUCTOS para cierre de tarjeta).
-
-- CRITERIO ESTRICTO PARA CRÉDITOS / CARTERA > REVERSIÓN:
-  Asigna CRÉDITOS / CARTERA > REVERSIÓN ÚNICAMENTE cuando se cumplan TODAS estas condiciones:
-  1) El producto es un CRÉDITO / CARTERA (consumo, vivienda, vehículo, leasing, libranza u obligación de cartera; NUNCA tarjeta de crédito).
-  2) El cliente solicita EXPRESAMENTE reversar, anular, deshacer o devolver a su cuenta de origen un pago o abono que YA FUE APLICADO a esa obligación de cartera.
-  PROHIBIDO clasificar como CRÉDITOS / CARTERA > REVERSIÓN cuando:
-  - El producto sea una tarjeta de crédito (TC).
-  - El pago NO aparece aplicado o no se ve reflejado -> PAGOS / ABONOS > APLICACIÓN DE PAGO.
-  - El cliente pide rastrear un pago o validar dónde quedó aplicado -> PAGOS / ABONOS > APLICACIÓN DE PAGO.
-  - El cliente pide trasladar un pago entre obligaciones o corregir la aplicación de un pago -> CRÉDITOS / CARTERA > REAPLICACIONES.
-  - El cliente reporta un pago duplicado SIN solicitar expresamente reversión o devolución del dinero -> PAGOS / ABONOS > APLICACIÓN DE PAGO.
-  - El cliente pide reliquidación, ajuste de saldo o aclaración de saldo -> CRÉDITOS / CARTERA > ESTADO DE OBLIGACIÓN / SALDOS.
-  - El cliente pide devolución de compras en comercios, transacciones con tarjeta o fraude -> TARJETAS > COMPRAS Y DEVOLUCIONES o FRAUDES.
-  - Solo aparecen palabras como "devolución", "reintegro", "ajuste" o "error" sin solicitud expresa de reversar un pago previamente aplicado a cartera.
-
-- PRIORIDAD ENTRE SUBCATEGORÍAS DE PAGOS EN CARTERA:
-  1) Pago no reflejado / pendiente / rastreo / validación de aplicación -> PAGOS / ABONOS > APLICACIÓN DE PAGO.
-  2) Cambiar imputación a capital, plazo, cobertura de cuota, corregir aplicación o trasladar entre obligaciones -> CRÉDITOS / CARTERA > REAPLICACIONES.
-  3) Consulta de pagos anteriores / relación histórica -> CRÉDITOS / CARTERA > HISTÓRICO DE PAGO.
-  4) Reliquidación, aclaración o ajuste de saldo de obligación -> CRÉDITOS / CARTERA > ESTADO DE OBLIGACIÓN / SALDOS.
-  5) Solicitud expresa de devolver/reversar un pago ya aplicado a cartera hacia la cuenta de origen -> CRÉDITOS / CARTERA > REVERSIÓN.
-
-- CANCELACIÓN DE TARJETA DE CRÉDITO (PRIORIDAD ALTA):
-  Cuando el cliente solicita cancelar, cerrar, terminar o dar de baja su tarjeta de crédito, reporta que no ha podido cancelarla, indica que sigue activa después de solicitar su cancelación, manifiesta que no desea continuar con el producto o pide confirmar que su tarjeta quedó cancelada:
-  -> Clasifica SIEMPRE en: PRODUCTOS > CANCELACIÓN DE PRODUCTOS (con producto_detectado: "TARJETA DE CRÉDITO").
-  -> NUNCA clasifiques la cancelación de tarjeta de crédito en CONDICIONES, incluso si el cliente menciona como antecedente que ya no le sirven las condiciones o la tasa.
-- DIFERENCIAS OBLIGATORIAS EN TARJETAS:
-  1) Cancelar/cerrar el producto tarjeta -> PRODUCTOS > CANCELACIÓN DE PRODUCTOS.
-  2) Cancelación/pago total de la deuda u obligación (sin pedir cierre del plástico) -> PAGOS / ABONOS o CRÉDITOS / CARTERA según el producto real, NO cancelación de producto.
-  3) Bloqueo, desbloqueo, plástico retenido, deterioro, no entrega o reposición -> TARJETAS > PLÁSTICO Y BLOQUEO.
-  4) Cobro de cuota de manejo después de haber cancelado la tarjeta -> CUOTAS DE MANEJO > COBRO POSTERIOR A CANCELACIÓN.
-  5) Activación o imposibilidad de activar la tarjeta -> PRODUCTOS > ACTIVACIÓN DE PRODUCTOS.
-  6) Cupo (aumento, disminución, cupo no disponible, sobrecupo, avances) -> TARJETAS > CUPO Y AVANCES.
-  7) Compras, devoluciones comerciales, cobros en tarjeta o doble cobro en datáfono -> TARJETAS > COMPRAS Y DEVOLUCIONES.
-  8) Compras diferidas, rediferir o número de cuotas de compra -> TARJETAS > DIFERIDOS Y FINANCIACIÓN.
-  9) Millas, puntos, LATAM, Socio LATAM, Millas LATAM, LATAM Pass, TuPlus -> TARJETAS > MILLAS Y PROGRAMAS DE LEALTAD.
-  10) Inconformidad pura con tasa/condiciones del crédito o tarjeta SIN solicitud de cancelación -> CONDICIONES (subcategoría correspondiente).
-
-### 5. REGLAS ESPECÍFICAS POR PRODUCTO Y OPERACIÓN
-- PAGOS / ABONOS: Clasifica según la intención real del cliente en la subcategoría correspondiente: APLICACIÓN DE PAGO (pagos no reflejados, no aplicados, rastreo, demorados, mal aplicados, duplicados sin solicitud de devolución o reversión de pago de tarjeta de crédito), DÉBITOS AUTOMÁTICOS (inscripción, cancelación o débitos automáticos duplicados) o PAGOS Y RECAUDOS (convenios, facturas o servicios públicos); excluye PSE. Cuando exista una categoría más específica en el catálogo para una obligación de cartera (como CRÉDITOS / CARTERA > REVERSIÓN únicamente para solicitud expresa de reversar/devolver un pago ya aplicado a cartera, REAPLICACIONES para imputación a capital/cuota/plazo o traslado entre obligaciones, HÁBITO DE PAGO, HISTÓRICO DE PAGO o TRANSFERENCIAS), utiliza esa categoría específica. Las menciones a Itaú no alteran la categoría, el producto ni la clasificación. Si la certeza es baja por falta de información real, enviar a REVISIÓN HUMANA.
-- FRAUDES: Operación, compra, débito, transferencia o producto no reconocido, suplantación o hurto -> FRAUDES.
-- PSE: Pago, error o soporte a través de PSE -> PSE (conservando producto_detectado).
-- CDT: Si menciona CDT / certificado de depósito a término / Deceval -> categoría CDT.
-  ¡REGLA PRIORITARIA VISUALIZACIÓN!: Si menciona "visualización" o no poder ver/consultar el CDT en canales/app/banca virtual -> CDT > VISUALIZACIÓN (prioridad sobre CERTIFICADO DE SALDO O DECEVAL).
-  Diferenciar PAGO (CDT ya cancelado/liquidado pero no han entregado el dinero) vs CANCELACIÓN (desea cancelar anticipadamente) vs RENDIMIENTOS / INTERESES vs RENOVACIÓN vs CERTIFICADOS TRIBUTARIOS vs CERTIFICADO DE SALDO O DECEVAL vs APERTURA. ¡La palabra "cuenta" NUNCA es CDT!
-- CUOTAS DE MANEJO: Solo cuando exista evidencia real de cargo por manejo/administración/mantenimiento de tarjeta o cuenta. ¡PROHIBIDO clasificar cuotas de crédito, plan de pagos, leasing o vivienda como CUOTAS DE MANEJO!
-- HONORARIOS Y GASTOS DE COBRANZA: Gastos de cobranza, honorarios jurídicos/casa de cobranza, cobro sin mora o posterior al pago.
-- CARTERA / CRÉDITOS: Diferenciar exactamente entre PLAN DE PAGOS, FRECH (incluyendo errores ortográficos FRESH/FRENCH/FRESCH), AUMENTO DE CUOTA, ENDOSO, REVERSIÓN (solo devolución/reversión expresa de pago ya aplicado a cartera), REAPLICACIONES, HÁBITO DE PAGO, HISTÓRICO DE PAGO, TITULARES, CAMBIO DE FECHA, REFINANCIACIÓN Y ACUERDOS, ESTADO DE OBLIGACIÓN / SALDOS. Si menciona Impuesto Predial en crédito hipotecario o leasing habitacional -> CRÉDITOS / CARTERA (PLAN DE PAGOS o ESTADO DE OBLIGACIÓN / SALDOS según si es liquidación/plan o estado/cobro).
-- GT5: Cargo a cuenta oficina / cargo cuenta día / RECUP TRANX -> GT5.
-- GMF: 4x1000, marcación, desmarcación o devolución -> GMF.
-- EMBARGOS: Medida cautelar judicial real. ¡NUNCA confundir la expresión "sin embargo" con un embargo financiero!
-- CANALES DIGITALES, TRANSFERENCIAS, INFORMACIÓN Y DOCUMENTOS, ACTUALIZACIÓN DE DATOS, SEGUROS, SERVICIO / ATENCIÓN: asigna la combinación exacta del catálogo vigente.
-
-VALIDACIÓN FINAL OBLIGATORIA ANTES DE ENTREGAR CADA EXPEDIENTE:
-1) Verifica si el cliente habla de TARJETA DE CRÉDITO o de CRÉDITO/CARTERA.
-2) Si es TARJETA DE CRÉDITO, confirma que NO quedó en CRÉDITOS / CARTERA.
-3) Si asignaste CRÉDITOS / CARTERA > REVERSIÓN, confirma que el pago YA fue aplicado a una obligación de cartera y que el cliente pidió EXPRESAMENTE reversarlo o devolver el dinero a su cuenta.
-4) Confirma que no corresponde a una subcategoría más precisa (APLICACIÓN DE PAGO, REAPLICACIONES, HISTÓRICO DE PAGO, ESTADO DE OBLIGACIÓN / SALDOS, COMPRAS Y DEVOLUCIONES o FRAUDES).
-5) Confirma que la categoría y subcategoría existen literalmente en el catálogo vigente.
-
-### 6. CATÁLOGO VIGENTE (ÚNICAS COMBINACIONES PERMITIDAS)
+### CATÁLOGO VIGENTE (ÚNICAS COMBINACIONES PERMITIDAS)
 ${activeCatalogSummary}
 
-### 7. SALIDA ESTRUCTURADA OBLIGATORIA
-Para cada expediente devuelve un objeto JSON con:
-- expediente: mismo identificador recibido.
-- categoria_principal: nombre EXACTO de una categoría del catálogo vigente.
-- subcategoria: nombre EXACTO de una subcategoría válida perteneciente a esa categoria_principal.
-- producto_detectado: producto financiero involucrado (ej. "TARJETA DE CRÉDITO", "CDT", "CUENTA DE AHORROS", "CRÉDITO HIPOTECARIO", "CRÉDITO DE LIBRE INVERSIÓN", "LEASING HABITACIONAL", etc.).
-- problema_principal: causa concreta del caso en frase breve y clara.
-- resumen_requerimiento: máximo 20 palabras explicando la petición o reclamo real del cliente.
-- intencion_cliente: intención operativa real del cliente.
-- evidencia_textual: fragmento breve y fiel de la descripción que sustenta la clasificación.
-- propuesta_respuesta: orientación breve y profesional para el analista (no es respuesta oficial definitiva; o "NO APLICA - REQUIERE VALIDACIÓN INTERNA." para fraudes/embargos; o "NO APLICA - INFORMACIÓN INSUFICIENTE PARA PROPONER RESPUESTA." si es insuficiente).
-- confianza: entero de 0 a 100.
-- requiere_revision_humana: true si la información es insuficiente para clasificar con certeza.
+### SALIDA JSON OBLIGATORIA
+Por cada expediente devuelve: expediente, categoria_principal, subcategoria, producto_detectado, problema_principal, resumen_requerimiento (máx. 20 palabras), intencion_cliente, evidencia_textual (extracto fiel), propuesta_respuesta (orientativa breve; "NO APLICA - REQUIERE VALIDACIÓN INTERNA." para fraudes/embargos; "NO APLICA - INFORMACIÓN INSUFICIENTE PARA PROPONER RESPUESTA." si es insuficiente), confianza (0-100), requiere_revision_humana (true solo si falta información o hay ambigüedad real).
 
 EXPEDIENTES A ANALIZAR (JSON):
 ${JSON.stringify(formattedCases, null, 2)}
@@ -953,6 +899,12 @@ ${JSON.stringify(formattedCases, null, 2)}
         aiData?.solicitud_cliente || aiData?.intencion_cliente || 'Atención de solicitud',
       evidencia_textual: aiData?.evidencia_textual || rec.descripcion_original.slice(0, 100),
       propuesta_respuesta: aiData?.propuesta_respuesta || undefined,
+      motivo_permanencia_otras: isStillOtras
+        ? buildConcreteOtrasReason(
+            rec.descripcion_original,
+            aiData?.producto_detectado || rec.producto_original || 'NO ESPECIFICADO'
+          ).motivo
+        : undefined,
       origen_clasificacion: isStillOtras ? 'CONFIRMADO_OTRAS' : 'CLASIFICACION_INICIAL',
       segunda_validacion_otras: isStillOtras
         ? undefined

@@ -184,6 +184,7 @@ export function computeClassificationQualityMetrics(
     } else {
       totalContinuaEnOtras++;
       const rawReason =
+        a.motivo_permanencia_otras ||
         a.segunda_validacion_otras?.motivo_permanencia_otras ||
         a.segunda_validacion_otras?.motivo_revision_humana ||
         a.motivo_de_revision ||
