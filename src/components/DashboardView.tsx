@@ -13,7 +13,12 @@ import {
 } from 'lucide-react';
 import { EnrichedPQRSRecord, SemanticGroup, TipoCasoSFC } from '../types';
 import { exportEnrichedExcel, exportCategoriesSummaryExcel } from '../services/excelService';
-import { inferTipoCasoSFC, recordRequiresHumanReview } from '../services/classifierEngine';
+import {
+  inferTipoCasoSFC,
+  isSinContenidoReview,
+  recordRequiresHumanReview,
+  requiresDecisionReview
+} from '../services/classifierEngine';
 
 // Preserve exported helper import reference for consistency
 void exportCategoriesSummaryExcel;
@@ -36,13 +41,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const total = records.length;
   const procesados = records.filter(r => r.analisis).length;
   const pendientes = total - procesados;
-  const conRevision = records.filter(r => recordRequiresHumanReview(r)).length;
+  const conRevisionTotal = records.filter(r => recordRequiresHumanReview(r)).length;
+  const porDecidir = records.filter(r => requiresDecisionReview(r)).length;
+  const sinContenidoCount = records.filter(r => isSinContenidoReview(r)).length;
+  const otrasCount = records.filter(r => (r.analisis?.categoria_principal || r.analisis?.categoria) === 'OTRAS').length;
   const inconsistencias = records.filter(r => r.analisis?.posible_inconsistencia).length;
   const altaConfianza = records.filter(r => r.analisis?.nivel_confianza === 'Alta').length;
   const bajaConfianza = records.filter(r => r.analisis?.nivel_confianza === 'Baja').length;
   const nuevosPatrones = groups.filter(g => g.es_nuevo_patron);
 
   // Preserve calculations used across platform metrics
+  void conRevisionTotal;
   void altaConfianza;
   void bajaConfianza;
   void nuevosPatrones;
@@ -224,10 +233,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {/* Tarjeta ámbar: La IA necesita tu confirmación */}
+          {/* Tarjeta ámbar: La IA necesita tu confirmación (solo casos por decidir, excluyendo Sin contenido) */}
           <div
             className={`rounded-2xl p-6 flex flex-col justify-between transition-colors shadow-[0_2px_10px_rgba(11,19,48,0.05)] border ${
-              conRevision > 0
+              porDecidir > 0
                 ? 'bg-amber-50/55 border-amber-200/90'
                 : 'bg-emerald-50/40 border-emerald-200/80'
             }`}
@@ -236,7 +245,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <div className="flex items-start justify-between gap-4">
                 <div className="min-w-0">
                   <div className="flex items-start gap-2.5">
-                    {conRevision > 0 ? (
+                    {porDecidir > 0 ? (
                       <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
                     ) : (
                       <CheckCircle className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
@@ -250,25 +259,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className="text-right shrink-0 tabular-nums">
                   <span
                     className={`text-3xl font-bold tracking-tight block leading-none ${
-                      conRevision > 0 ? 'text-amber-700' : 'text-emerald-700'
+                      porDecidir > 0 ? 'text-amber-700' : 'text-emerald-700'
                     }`}
                   >
-                    {conRevision}
+                    {porDecidir}
                   </span>
-                  <span className="text-xs text-slate-600 block mt-1">expedientes</span>
+                  <span className="text-xs text-slate-600 block mt-1">por decidir</span>
                 </div>
               </div>
 
               <p className="text-sm text-slate-700 mt-3 leading-relaxed">
-                La IA no está segura de la clasificación o falta información en el caso. Confírmala o corrígela antes de responder.
+                Casos con producto ambiguo, fuera de catálogo o baja confianza que requieren tu decisión antes de responder.
               </p>
-              <p className="text-xs text-slate-500 mt-2 leading-relaxed">
-                Ej.: el cliente escribe poco y no queda claro qué pide.
+              <p className="text-xs text-slate-500 mt-2 leading-relaxed tabular-nums">
+                Sin contenido: <strong className="text-slate-700">{sinContenidoCount}</strong> (revisar adjunto o CRM aparte)
               </p>
             </div>
 
             <div className="mt-5 pt-4 border-t border-slate-900/8 flex flex-wrap items-center justify-between gap-3">
-              {conRevision > 0 ? (
+              {porDecidir > 0 ? (
                 <>
                   <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-800">
                     <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -284,10 +293,22 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </button>
                 </>
               ) : (
-                <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-emerald-700">
-                  <CheckCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  Sin casos pendientes
-                </span>
+                <div className="w-full flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-emerald-700">
+                    <CheckCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    Sin casos por decidir
+                  </span>
+                  {sinContenidoCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('revision')}
+                      className="text-xs font-semibold text-[#2F6BFF] hover:underline inline-flex items-center gap-1"
+                    >
+                      Ver sin contenido ({sinContenidoCount})
+                      <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -362,18 +383,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </section>
 
-      {/* 2) Bloque "Estado general del lote" — SOLO 3 indicadores */}
+      {/* 2) Bloque "Estado general del lote" — Total, OTRAS, Por decidir y Sin contenido */}
       <section aria-labelledby="heading-panorama" className={`${cardSurface} overflow-hidden`}>
         <div className="px-6 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
           <h2 id="heading-panorama" className="text-base font-semibold text-[#0B1330]">
             Estado general del lote
           </h2>
           <p className="text-xs text-slate-500">
-            Resumen informativo del archivo cargado actualmente
+            Resumen operativo del archivo cargado ({procesados} analizados · {groups.length} grupos)
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-100">
+        <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-100">
           <div className="p-5 sm:p-6">
             <div className="flex items-center gap-2">
               <FileText className="w-4 h-4 text-[#2F6BFF] shrink-0" aria-hidden="true" />
@@ -381,31 +402,50 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
             <span className="text-2xl font-bold text-[#0B1330] tabular-nums block mt-2">{total}</span>
             <span className="text-xs text-slate-500 block mt-1">
-              {pendientes > 0 ? `${pendientes} pendientes de analizar` : 'Todos los casos cargados'}
+              {pendientes > 0 ? `${pendientes} pendientes de analizar` : `${procesados} analizados (${total > 0 ? ((procesados / total) * 100).toFixed(0) : 0}%)`}
             </span>
           </div>
 
           <div className="p-5 sm:p-6">
             <div className="flex items-center gap-2">
-              <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
-              <span className="text-sm font-medium text-slate-600">Analizados con IA</span>
+              <Layers className="w-4 h-4 text-slate-600 shrink-0" aria-hidden="true" />
+              <span className="text-sm font-medium text-slate-600">OTRAS</span>
             </div>
             <div className="flex items-baseline gap-2 mt-2 tabular-nums">
-              <span className="text-2xl font-bold text-[#0B1330]">{procesados}</span>
-              <span className="text-sm font-semibold text-emerald-700">
-                {total > 0 ? `${((procesados / total) * 100).toFixed(0)}%` : '0%'}
+              <span className="text-2xl font-bold text-[#0B1330]">{otrasCount}</span>
+              <span className="text-xs font-semibold text-slate-500">
+                {total > 0 ? `${((otrasCount / total) * 100).toFixed(1)}%` : '0%'}
               </span>
             </div>
-            <span className="text-xs text-slate-500 block mt-1">Expedientes clasificados automáticamente</span>
+            <span className="text-xs text-slate-500 block mt-1">Casos atípicos fuera de catálogo</span>
           </div>
 
           <div className="p-5 sm:p-6">
             <div className="flex items-center gap-2">
-              <Layers className="w-4 h-4 text-[#2F6BFF] shrink-0" aria-hidden="true" />
-              <span className="text-sm font-medium text-slate-600">Grupos similares</span>
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+              <span className="text-sm font-medium text-slate-600">Por decidir</span>
             </div>
-            <span className="text-2xl font-bold text-[#0B1330] tabular-nums block mt-2">{groups.length}</span>
-            <span className="text-xs text-slate-500 block mt-1">Casos agrupados por problema parecido</span>
+            <div className="flex items-baseline gap-2 mt-2 tabular-nums">
+              <span className="text-2xl font-bold text-amber-700">{porDecidir}</span>
+              <span className="text-xs font-semibold text-amber-700">
+                {total > 0 ? `${((porDecidir / total) * 100).toFixed(1)}%` : '0%'}
+              </span>
+            </div>
+            <span className="text-xs text-slate-500 block mt-1">Revisión humana con decisión pendiente</span>
+          </div>
+
+          <div className="p-5 sm:p-6">
+            <div className="flex items-center gap-2">
+              <FileSpreadsheet className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+              <span className="text-sm font-medium text-slate-600">Sin contenido</span>
+            </div>
+            <div className="flex items-baseline gap-2 mt-2 tabular-nums">
+              <span className="text-2xl font-bold text-slate-800">{sinContenidoCount}</span>
+              <span className="text-xs font-semibold text-slate-500">
+                {total > 0 ? `${((sinContenidoCount / total) * 100).toFixed(1)}%` : '0%'}
+              </span>
+            </div>
+            <span className="text-xs text-slate-500 block mt-1">Revisar adjunto o CRM aparte</span>
           </div>
         </div>
       </section>

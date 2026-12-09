@@ -594,6 +594,7 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
             requiere_revision: true,
             requiere_revision_humana: 'SI',
             motivo_de_revision: motivoRevision,
+            motivo_revision_estandar: 'Fuera de catálogo',
             motivo_permanencia_otras: motivoPermanencia,
             origen_clasificacion: 'CONFIRMADO_OTRAS',
             segunda_validacion_otras: segundaValidacionInfo,
@@ -656,6 +657,7 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
           requiere_revision: true,
           requiere_revision_humana: 'SI',
           motivo_de_revision: motivoRevision,
+          motivo_revision_estandar: 'Fuera de catálogo',
           motivo_permanencia_otras: initial.motivo_permanencia_otras || motivoPermanencia,
           origen_clasificacion: 'CONFIRMADO_OTRAS',
           segunda_validacion_otras: segundaValidacionInfo

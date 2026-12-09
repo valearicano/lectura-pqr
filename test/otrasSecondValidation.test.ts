@@ -405,7 +405,7 @@ async function runOtrasSecondValidationTests(): Promise<void> {
         k => k.includes('segunda_validacion') || k.includes('origen_clasificacion') || k.includes('motivo_permanencia')
       );
       const uniqueKeyCount = new Set(keys).size === keys.length;
-      return hasAllCanonical && !hasTraceLeak && uniqueKeyCount && canonicalSet.size === 10;
+      return hasAllCanonical && !hasTraceLeak && uniqueKeyCount && canonicalSet.size === 11;
     });
     check(
       'Exportación Excel: Sin duplicación de expedientes ni columnas y sin filtrar trazabilidad interna',

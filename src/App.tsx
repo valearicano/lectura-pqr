@@ -7,7 +7,7 @@ import { GruposSimilaresView } from './components/GruposSimilaresView';
 import { RevisionHumanaView } from './components/RevisionHumanaView';
 import { CategoriasView } from './components/CategoriasView';
 import { DocumentReaderView } from './components/documentReader/DocumentReaderView';
-import { inferTipoCasoSFC, recordRequiresHumanReview } from './services/classifierEngine';
+import { inferTipoCasoSFC, requiresDecisionReview } from './services/classifierEngine';
 import { clusterRecords } from './services/similarityService';
 import { DocumentRecord } from './services/documentTypes';
 import { EnrichedPQRSRecord, SemanticGroup, TipoCasoSFC } from './types';
@@ -89,8 +89,8 @@ export default function App() {
     setCurrentTab('categorias');
   };
 
-  // Pending reviews count using the single shared review rule
-  const pendingReviewCount = records.filter(r => recordRequiresHumanReview(r)).length;
+  // Pending reviews count (solo "por decidir", excluyendo "Sin contenido")
+  const pendingReviewCount = records.filter(r => requiresDecisionReview(r)).length;
 
   return (
     <div className="min-h-screen bg-[#F5F7FC] text-[#0B1330] font-sans flex flex-col selection:bg-[#2F6BFF]/15 selection:text-[#0B1330]">

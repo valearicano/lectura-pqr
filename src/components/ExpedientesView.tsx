@@ -19,6 +19,7 @@ import {
 import { EnrichedPQRSRecord, CATEGORIAS_OFICIALES_16, TipoCasoSFC } from '../types';
 import { exportEnrichedExcel, exportCategoriesSummaryExcel } from '../services/excelService';
 import {
+  getMotivoRevision,
   inferTipoCasoSFC,
   detectMencionaItau,
   ETIQUETA_MENCIONA_ITAU,
@@ -368,6 +369,7 @@ export const ExpedientesView: React.FC<ExpedientesViewProps> = ({
                   <th className="py-3 px-3.5 whitespace-nowrap">Tipo de caso</th>
                   <th className="py-3 px-3.5 text-center">Confianza</th>
                   <th className="py-3 px-3.5 text-center">Revisión Humana</th>
+                  <th className="py-3 px-3.5 whitespace-nowrap">Motivo de revisión</th>
                   <th className="py-3 px-3.5 text-right">Detalle</th>
                 </tr>
               </thead>
@@ -378,6 +380,7 @@ export const ExpedientesView: React.FC<ExpedientesViewProps> = ({
                   const subcat = a?.subcategoria || 'General';
                   const resumenReq = a?.resumen_requerimiento || a?.resumen_normalizado || r.descripcion_original.slice(0, 100);
                   const needsReview = recordRequiresHumanReview(r);
+                  const motivoRev = getMotivoRevision(a, r);
 
                   return (
                     <tr 
@@ -441,6 +444,23 @@ export const ExpedientesView: React.FC<ExpedientesViewProps> = ({
                           <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-semibold text-[11px]">
                             NO
                           </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3.5 whitespace-nowrap">
+                        {motivoRev ? (
+                          <span className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold ${
+                            motivoRev === 'Sin contenido (revisar adjunto o CRM)'
+                              ? 'bg-slate-100 text-slate-700'
+                              : motivoRev === 'Producto ambiguo'
+                                ? 'bg-violet-100 text-violet-800'
+                                : motivoRev === 'Fuera de catálogo'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-rose-100 text-rose-800'
+                          }`}>
+                            {motivoRev}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
                         )}
                       </td>
                       <td className="py-3 px-3.5 text-right whitespace-nowrap">
@@ -827,9 +847,14 @@ export const ExpedientesView: React.FC<ExpedientesViewProps> = ({
                       </span>
                     </div>
                     {recordRequiresHumanReview(activeRecord) && (
-                      <p className="text-amber-950 mt-1 text-[11px]">
-                        {activeRecord.analisis.motivo_de_revision || 'Caso con elementos atípicos, ambigüedad o alerta que amerita validación por un analista humano.'}
-                      </p>
+                      <div className="mt-1 space-y-1">
+                        <p className="text-amber-900 font-semibold text-[11px]">
+                          Motivo de revisión: {getMotivoRevision(activeRecord.analisis, activeRecord)}
+                        </p>
+                        <p className="text-amber-950 text-[11px]">
+                          {activeRecord.analisis.motivo_de_revision || 'Caso con elementos atípicos, ambigüedad o alerta que amerita validación por un analista humano.'}
+                        </p>
+                      </div>
                     )}
                   </div>
                 </div>

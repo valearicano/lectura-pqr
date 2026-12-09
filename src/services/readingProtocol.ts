@@ -101,6 +101,10 @@ export function normalizeProductName(rawProduct?: string): string {
     return 'NO ESPECIFICADO';
   }
 
+  if (clean === 'VARIOS') {
+    return 'VARIOS';
+  }
+
   // CDT
   if (
     clean === 'CDT' ||
@@ -126,7 +130,7 @@ export function normalizeProductName(rawProduct?: string): string {
     return 'TARJETA DÉBITO';
   }
 
-  // Tarjeta de Crédito (TC, TDC, T.C., VISA, MASTERCARD, etc.)
+  // Tarjeta de Crédito (TC, TDC, T.C., VISA, MASTERCARD, Signature, Black, Platinum, etc.)
   if (
     clean === 'TC' ||
     clean === 'TDC' ||
@@ -138,7 +142,7 @@ export function normalizeProductName(rawProduct?: string): string {
     clean === 'TARJETAS DE CREDITO' ||
     clean === 'TARJETA' ||
     /\bTARJETA(?:S)?\s+(?:DE\s+)?CREDITO\b/.test(clean) ||
-    /\b(?:TC|TDC)\b/.test(clean)
+    /\b(?:TC|TDC|SIGNATURE|BLACK|PLATINUM|VISA|MASTERCARD|AMEX|AMERICAN EXPRESS|DINERS)\b/.test(clean)
   ) {
     return 'TARJETA DE CRÉDITO';
   }
@@ -178,10 +182,10 @@ export function normalizeProductName(rawProduct?: string): string {
   if (clean.includes('LEASING')) {
     return 'LEASING';
   }
-  if (clean.includes('LIBRE INVERSION')) {
+  if (clean.includes('LIBRE INVERSION') || clean.includes('LIBRE DESTINO')) {
     return 'CRÉDITO DE LIBRE INVERSIÓN';
   }
-  if (clean.includes('ROTATIVO')) {
+  if (clean.includes('ROTATIVO') || clean.includes('CREDISERVICE')) {
     return 'CRÉDITO ROTATIVO';
   }
   if (hasVehicleCreditMention(clean)) {

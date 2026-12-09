@@ -1,7 +1,9 @@
 import * as XLSX from 'xlsx';
 import { EnrichedPQRSRecord, SemanticGroup } from '../types';
 import {
+  getMotivoRevision,
   inferTipoCasoSFC,
+  isSinContenidoReview,
   recordRequiresHumanReview,
   requiresHumanReview
 } from './classifierEngine';
@@ -59,6 +61,7 @@ export const CANONICAL_ANALYSIS_COLUMNS = [
   'PROPUESTA DE RESPUESTA',
   'NIVEL DE CONFIANZA',
   'REQUIERE REVISIÓN',
+  'Motivo de revisión',
   'Tipo de caso'
 ] as const;
 
@@ -111,6 +114,9 @@ const LEGACY_ANALYSIS_KEYS = new Set([
   'REQUIERE_REVISION',
   'REQUIERE_REVISION_HUMANA',
   'POSIBLE_INCONSISTENCIA',
+  'Motivo de revisión',
+  'MOTIVO DE REVISIÓN',
+  'MOTIVO DE REVISION',
   'MOTIVO_DE_REVISION',
   'MOTIVO_REVISION',
   'FECHA DEL PAGO',
@@ -176,7 +182,7 @@ export function buildExportRow(record: EnrichedPQRSRecord): Record<string, any> 
     row['NO_SS'] = record.numero_expediente;
   }
 
-  // 2. Extract values for the exact 9 canonical fields
+  // 2. Extract values for the canonical fields
   const a = record.analisis;
   const catPrincipal = a?.categoria_principal || a?.categoria || 'Sin procesar';
   const subcatIa = a?.subcategoria_ia || a?.subcategoria || 'General';
@@ -187,6 +193,7 @@ export function buildExportRow(record: EnrichedPQRSRecord): Record<string, any> 
   const propuestaRespuesta = a?.propuesta_respuesta || '';
   const nivelConfianza = normalizeNivelConfianza(a);
   const requiereRevision = normalizeRequiereRevision(a, record);
+  const motivoRevision = getMotivoRevision(a, record);
   const tipoCaso = a
     ? a.tipo_caso || inferTipoCasoSFC(record, a) || 'Pendiente'
     : 'Sin procesar';
@@ -201,6 +208,7 @@ export function buildExportRow(record: EnrichedPQRSRecord): Record<string, any> 
   row['PROPUESTA DE RESPUESTA'] = propuestaRespuesta;
   row['NIVEL DE CONFIANZA'] = nivelConfianza;
   row['REQUIERE REVISIÓN'] = requiereRevision;
+  row['Motivo de revisión'] = motivoRevision;
   row['Tipo de caso'] = tipoCaso;
 
   return row;
@@ -208,8 +216,8 @@ export function buildExportRow(record: EnrichedPQRSRecord): Record<string, any> 
 
 /**
  * Generates and downloads the enriched Excel file (PQRS_ANALIZADAS.xlsx)
- * with strictly 1 version of the 9 analysis columns, zero duplicate fields,
- * preserving original uploaded columns.
+ * with strictly 1 version of the canonical analysis columns, zero duplicate fields,
+ * preserving original uploaded columns. Does NOT hide "Sin contenido" rows.
  */
 export function exportEnrichedExcel(
   records: EnrichedPQRSRecord[],
@@ -222,7 +230,7 @@ export function exportEnrichedExcel(
 
   const exportRows = filteredRecords.map(r => buildExportRow(r));
 
-  // Determine headers ordering: all original headers followed by canonical 9 analysis columns
+  // Determine headers ordering: all original headers followed by canonical analysis columns
   const headerKeys: string[] = [];
   if (exportRows.length > 0) {
     const firstRowKeys = Object.keys(exportRows[0]);
@@ -244,6 +252,7 @@ export function exportEnrichedExcel(
       if (k === 'PROPUESTA DE RESPUESTA') return { wch: 45 };
       if (k === 'NIVEL DE CONFIANZA') return { wch: 18 };
       if (k === 'REQUIERE REVISIÓN') return { wch: 18 };
+      if (k === 'Motivo de revisión') return { wch: 36 };
       if (k === 'Tipo de caso') return { wch: 18 };
       if (k.toUpperCase().includes('DESC')) return { wch: 45 };
       return { wch: 20 };
@@ -254,6 +263,18 @@ export function exportEnrichedExcel(
   XLSX.utils.book_append_sheet(workbook, worksheet, 'PQRS Analizadas');
 
   XLSX.writeFile(workbook, filename);
+}
+
+/**
+ * Generates and downloads an Excel file containing ONLY cases classified as
+ * "Sin contenido (revisar adjunto o CRM)" for offline attachment/CRM verification.
+ */
+export function exportSinContenidoExcel(
+  records: EnrichedPQRSRecord[],
+  filename = 'PQRS_SIN_CONTENIDO.xlsx'
+): void {
+  const sinContenidoRecords = records.filter(r => isSinContenidoReview(r));
+  exportEnrichedExcel(sinContenidoRecords, filename, false);
 }
 
 /**

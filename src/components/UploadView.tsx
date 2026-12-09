@@ -16,7 +16,11 @@ import { parseExcelFile, exportEnrichedExcel } from '../services/excelService';
 import { detectColumns } from '../services/columnDetector';
 import { validateRecords } from '../services/dataValidator';
 import { SAMPLE_PQRS_DATA } from '../services/sampleData';
-import { recordRequiresHumanReview } from '../services/classifierEngine';
+import {
+  isSinContenidoReview,
+  recordRequiresHumanReview,
+  requiresDecisionReview
+} from '../services/classifierEngine';
 import { runPQRSAnalysisPipeline } from '../services/analysisOrchestrator';
 import { 
   BatchTelemetryMetrics,
@@ -565,22 +569,25 @@ export const UploadView: React.FC<UploadViewProps> = ({
 
           {/* Friendly Completion Summary & Actions */}
           {completedRecords && !isProcessing && (() => {
+            const totalCount = completedRecords.length;
             const revisionCount = completedRecords.filter(r => recordRequiresHumanReview(r)).length;
-            const clasificadosCount = Math.max(0, completedRecords.length - revisionCount);
+            const porDecidirCount = completedRecords.filter(r => requiresDecisionReview(r)).length;
+            const sinContenidoCount = completedRecords.filter(r => isSinContenidoReview(r)).length;
+            const otrasCount = completedRecords.filter(
+              r => (r.analisis?.categoria_principal || r.analisis?.categoria) === 'OTRAS'
+            ).length;
+            const clasificadosCount = Math.max(0, totalCount - revisionCount);
             return (
               <div className="mt-4 pt-4 border-t border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div className="space-y-1.5 text-xs">
                   <div className="text-sm font-bold text-white">
-                    🤖 Clasificación completada
+                    Clasificación completada · Total: {totalCount}
                   </div>
                   <div className="text-emerald-400 font-semibold">
-                    ✅ {clasificadosCount} expedientes clasificados automáticamente
+                    {clasificadosCount} clasificados automáticamente · OTRAS: {otrasCount}
                   </div>
-                  <div className={revisionCount > 0 ? 'text-amber-300 font-semibold' : 'text-slate-300 font-medium'}>
-                    🧑‍💼{' '}
-                    {revisionCount === 0
-                      ? 'Ningún expediente requiere revisión'
-                      : `${revisionCount} expedientes enviados a revisión humana`}
+                  <div className={porDecidirCount > 0 ? 'text-amber-300 font-semibold' : 'text-slate-300 font-medium'}>
+                    Por decidir: {porDecidirCount} · Sin contenido: {sinContenidoCount}
                   </div>
                   {usedRulesFallback && (
                     <p className="text-[11px] text-slate-400 pt-0.5">

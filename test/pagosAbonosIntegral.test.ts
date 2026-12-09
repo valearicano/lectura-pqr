@@ -713,7 +713,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const payG3Analysis = buildPQRSAnalysis(payG3Rec, classifyPQRDeterministic(payG3Rec));
   assert.strictEqual(normalizeNivelConfianza(payG3Analysis), 'BAJO', 'PAY-G3 ambiguo en revisión humana debe tener nivel BAJO');
 
-  assert.strictEqual(CANONICAL_ANALYSIS_COLUMNS.length, 10, 'El Excel debe conservar exactamente 10 columnas canónicas de análisis');
+  assert.strictEqual(CANONICAL_ANALYSIS_COLUMNS.length, 11, 'El Excel debe conservar exactamente 11 columnas canónicas de análisis (incluyendo Motivo de revisión)');
   const exportRow = buildExportRow({
     id: 'row-pay-a1',
     numero_expediente: payA1.id,

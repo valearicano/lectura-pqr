@@ -1,4 +1,5 @@
 import {
+  MotivoRevisionEstandar,
   OrigenClasificacion,
   PQRSAnalysis,
   SegundaValidacionOtrasInfo,
@@ -7,7 +8,10 @@ import {
 import { validateCatalogPair } from './catalog';
 import {
   cleanTextForClassification,
-  extractCleanEvidence
+  extractCleanEvidence,
+  extractDeclaredCrmProduct,
+  isSinContenidoParaClasificar,
+  normalizeForPriority9
 } from './textNormalizer';
 import {
   detectConflictingCategories,
@@ -25,10 +29,13 @@ export {
   detectConflictingCategories,
   extractCleanEvidence,
   extractCoreEvidence,
+  extractDeclaredCrmProduct,
   extractPriorResponseOrAdvisorContext,
   hasNonFraudDesconoceOrConfirmedUnblock,
   hasVehicleCreditMention,
   isMigrationHistoricalBackgroundOnly,
+  isSinContenidoParaClasificar,
+  normalizeForPriority9,
   normalizeProductName,
   preprocessCrmDescription
 };
@@ -301,6 +308,99 @@ export function recordRequiresHumanReview(record: {
   return requiresHumanReview(record.analisis, record);
 }
 
+/**
+ * Single canonical source of truth for the standardized "Motivo de revisión" value.
+ * Returns '' when the case does not require human review; otherwise returns strictly one of:
+ * - "Sin contenido (revisar adjunto o CRM)"
+ * - "Producto ambiguo"
+ * - "Fuera de catálogo"
+ * - "Baja confianza"
+ */
+export function getMotivoRevision(
+  analisis?: Partial<PQRSAnalysis>,
+  record?: { descripcion_original?: string; resumen_original?: string }
+): MotivoRevisionEstandar | '' {
+  if (!analisis || !requiresHumanReview(analisis, record)) {
+    return '';
+  }
+
+  if (
+    analisis.motivo_revision_estandar === 'Sin contenido (revisar adjunto o CRM)' ||
+    analisis.motivo_revision_estandar === 'Producto ambiguo' ||
+    analisis.motivo_revision_estandar === 'Fuera de catálogo' ||
+    analisis.motivo_revision_estandar === 'Baja confianza'
+  ) {
+    return analisis.motivo_revision_estandar;
+  }
+
+  const cat = String(analisis.categoria_principal || analisis.categoria || '').toUpperCase();
+  const sub = String(analisis.subcategoria || '').toUpperCase();
+  const motivo = String(analisis.motivo_de_revision || '').toLowerCase();
+
+  if (
+    motivo.includes('ambigüedad de producto') ||
+    motivo.includes('ambiguedad de producto') ||
+    motivo.includes('ambigüedad entre tarjeta') ||
+    motivo.includes('ambiguedad entre tarjeta') ||
+    motivo.includes('tarjeta de crédito como de crédito/cartera') ||
+    motivo.includes('tarjeta de credito como de credito/cartera') ||
+    motivo.includes('tarjeta de crédito y cartera') ||
+    motivo.includes('tarjeta de credito y cartera') ||
+    motivo.includes('producto ambiguo')
+  ) {
+    return 'Producto ambiguo';
+  }
+
+  if (
+    (record?.descripcion_original !== undefined && isSinContenidoParaClasificar(record.descripcion_original)) ||
+    cat === 'INFORMACIÓN INSUFICIENTE' ||
+    (cat === 'REVISIÓN HUMANA' &&
+      sub === 'INFORMACIÓN INSUFICIENTE' &&
+      (motivo.includes('vacía') ||
+        motivo.includes('vacia') ||
+        motivo.includes('menos de 20 caracteres') ||
+        motivo.includes('menos de 4 palabras') ||
+        motivo.includes('adjunto') ||
+        motivo.includes('anexo') ||
+        motivo.includes('sin contenido') ||
+        motivo.includes('únicamente menciona') ||
+        motivo.includes('unicamente menciona') ||
+        motivo.includes('no contiene detalles suficientes')))
+  ) {
+    return 'Sin contenido (revisar adjunto o CRM)';
+  }
+
+  if (
+    cat === 'OTRAS' ||
+    motivo.includes('fuera de catálogo') ||
+    motivo.includes('fuera de catalogo') ||
+    motivo.includes('otras / casos atípicos')
+  ) {
+    return 'Fuera de catálogo';
+  }
+
+  return 'Baja confianza';
+}
+
+export function isSinContenidoReview(record: {
+  descripcion_original?: string;
+  resumen_original?: string;
+  analisis?: PQRSAnalysis;
+}): boolean {
+  return (
+    recordRequiresHumanReview(record) &&
+    getMotivoRevision(record.analisis, record) === 'Sin contenido (revisar adjunto o CRM)'
+  );
+}
+
+export function requiresDecisionReview(record: {
+  descripcion_original?: string;
+  resumen_original?: string;
+  analisis?: PQRSAnalysis;
+}): boolean {
+  return recordRequiresHumanReview(record) && !isSinContenidoReview(record);
+}
+
 export interface PQRInputRecord {
   numero_expediente: string;
   descripcion_original: string;
@@ -323,6 +423,7 @@ export interface PQRClassificationResult {
   confianza: number;
   requiere_revision_humana: boolean;
   motivo_de_revision?: string;
+  motivo_revision_estandar?: MotivoRevisionEstandar;
   existe_inconsistencia?: 'SI' | 'NO';
   motivo_inconsistencia?: string;
   producto_detectado: string;
@@ -1185,6 +1286,11 @@ const CARD_SIGNAL_PATTERNS: RegExp[] = [
   /\bamex\b/i,
   /\bamerican\s+express\b/i,
   /\bdiners\b/i,
+  /\bsignature\b/i,
+  /\bplatinum\b/i,
+  /\b(?:tarjeta|visa|mastercard|tc|tdc)\s+black\b/i,
+  /\b(?:oferta\s+de\s+)?compras?\s+de\s+cartera\b/i,
+  /\bconsolidacion\s+de\s+(?:deuda|cartera)\b/i,
   /\bdatafonos?\b/i,
   /\bcomercios?\b/i,
   /compras?\s+en\s+(un\s+|el\s+)?(comercio|establecimiento)\b/i,
@@ -1198,6 +1304,8 @@ const CARTERA_SIGNAL_PATTERNS: RegExp[] = [
   /\bhipotecari[oa]s?\b/i,
   /\bvehiculos?\b/i,
   /\blibre\s+inversion\b/i,
+  /\blibre\s+destino\b/i,
+  /\bcrediservice\b/i,
   /\bprestamos?\b/i,
   /\bmicrocreditos?\b/i,
   /\b(frech|fresh|french|fresch)\b/i,
@@ -1212,6 +1320,49 @@ function stripForCardAndCarteraChecks(raw: string): string {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
+}
+
+/**
+ * Neutralizes credit-card balance-transfer phrases ("compra(s) de cartera", "oferta de compra de cartera",
+ * "consolidación de deuda/cartera") and merchant/card-offer mentions of "plan de pagos", "vehículo", and
+ * "préstamo" BEFORE checking cartera signals.
+ */
+function sanitizeNonCarteraMentions(fragment: string): string {
+  if (!fragment) return '';
+
+  // 1. Neutralize compra(s) de cartera / consolidación de deuda/cartera (these belong to TARJETAS > DIFERIDOS Y FINANCIACIÓN)
+  let s = fragment
+    .replace(/\b(?:oferta\s+de\s+)?compras?\s+de\s+cartera\b/gi, ' ')
+    .replace(/\bconsolidacion\s+de\s+(?:deuda|cartera)\b/gi, ' ');
+
+  // 2. Neutralize "plan de pagos", "vehículo", and "préstamo" when appearing inside a merchant/commerce name
+  //    or transaction description line (e.g., "- Transacciones: Descripción: TALLER VEHICULOS ...")
+  s = s.replace(
+    /\b(?:comercio|establecimiento|negocio|tienda|almacen|local|descripcion|taller|concesionario|parqueadero|serviteca|lavadero|aseguradora|soat)\s*[:\-]?\s*[^\n.;|,]{0,55}\b(?:vehiculos?|prestamos?|plan\s+de\s+pagos?)\b[^\n.;|,]*/gi,
+    ' '
+  );
+  s = s.replace(
+    /\b(?:compra|compras|consumo|consumos|transaccion|transacciones|cargo|cargos|datafono)\b[^\n.;|]{0,45}\ben\s+(?:el\s+comercio\s+|la\s+tienda\s+)?[^\n.;|,]{0,35}\b(?:vehiculos?|prestamos?|plan\s+de\s+pagos?)\b[^\n.;|,]*/gi,
+    ' '
+  );
+
+  // 3. Neutralize "plan de pagos", "vehículo", and "préstamo" when inside a credit card offer/promotion
+  const hasCardOfferCtx =
+    /\b(?:oferta|ofrecimiento|promocion|campana|beneficio|diferido|cuotas?\s+sin\s+interes|tasa\s+preferencial|compra\s+de\s+cartera|consolidacion\s+de\s+(?:deuda|cartera))\b/i.test(
+      fragment
+    ) &&
+    /\b(?:tarjeta|tc|tdc|visa|mastercard|amex|diners|signature|black|platinum|compra\s+de\s+cartera|consolidacion\s+de\s+(?:deuda|cartera))\b/i.test(
+      fragment
+    );
+
+  if (hasCardOfferCtx) {
+    s = s
+      .replace(/\bplan\s+de\s+pagos?\b/gi, ' ')
+      .replace(/\bprestamos?\b/gi, ' ')
+      .replace(/\bvehiculos?\b/gi, ' ');
+  }
+
+  return s;
 }
 
 function hasCardSignalInFragment(fragment: string): boolean {
@@ -1232,12 +1383,13 @@ function hasCardSignalInFragment(fragment: string): boolean {
 
 function hasCarteraSignalInFragment(fragment: string): boolean {
   if (!fragment) return false;
-  if (CARTERA_SIGNAL_PATTERNS.some(rx => rx.test(fragment))) {
+  const sanitized = sanitizeNonCarteraMentions(fragment);
+  if (CARTERA_SIGNAL_PATTERNS.some(rx => rx.test(sanitized))) {
     return true;
   }
   // "crédito" sin la palabra "tarjeta" (ni TC/TDC/franquicia de tarjeta) al lado
-  const withoutCardCredit = fragment
-    .replace(/\b(?:tarjetas?|tc|tdc)(?:\s+(?:visa|mastercard|amex|diners))?(?:\s+de)?\s+credito\b/g, ' ')
+  const withoutCardCredit = sanitized
+    .replace(/\b(?:tarjetas?|tc|tdc)(?:\s+(?:visa|mastercard|amex|diners|signature|black|platinum))?(?:\s+de)?\s+credito\b/g, ' ')
     .replace(/\b(?:cupo|linea)\s+de\s+credito\s+de\s+(?:mi|la)\s+tarjeta\b/g, ' ');
 
   if (!/\bcreditos?\b/i.test(withoutCardCredit)) {
@@ -1267,16 +1419,83 @@ function hasActionOrProblemSignal(clause: string): boolean {
 }
 
 /**
+ * Checks whether the client's request is product-agnostic (extractos, historial, certificados,
+ * paz y salvo, actualización de datos, atención/demora, canales digitales).
+ * For these requests, mentioning both Tarjeta de Crédito and Cartera does NOT change the category;
+ * they should be classified by the request with producto_detectado = "VARIOS".
+ */
+function isProductAgnosticRequest(rawText: string): boolean {
+  const p = normalizeForPriority9(rawText);
+  if (!p) return false;
+
+  const isDocOrExtractRequest =
+    /\b(?:extractos?|historial|consolidado|detalle\s+de\s+(?:movimientos|transacciones)|estado\s+de\s+cuenta|copia\s+de(?:l)?\s+(?:extracto|contrato|pagare|escritura)|certificad\w*|constancia|paz\s+y\s+salvo|documento\s+que\s+diga\s+que\s+esta\s+al\s+dia|al\s+dia\s+en\s+sus?\s+productos?)\b/i.test(
+      p
+    );
+
+  const isContactUpdateRequest =
+    /\b(?:actualiz\w*\s+(?:de\s+)?datos|cambio\s+de\s+correo|cambiar\s+(?:mi\s+|el\s+)?correo|no\s+me\s+vuelva\s+a\s+llegar\s+informacion|correo\s+de\s+otro\s+titular|datos\s+de\s+contacto)\b/i.test(
+      p
+    );
+
+  const isServiceOrDelayRequest =
+    /\b(?:mala\s+atencion|mal\s+servicio|gerente|reasignacion|no\s+tiene\s+respuesta|seguimiento\s+urgente|sin\s+respuesta|requerimiento\s+sin\s+responder|demora\s+en\s+respuesta)\b/i.test(
+      p
+    );
+
+  const isDigitalChannelRequest =
+    /\b(?:banca\s+movil|banca\s+virtual|portal\s+web|no\s+puedo\s+ingresar|no\s+me\s+deja\s+ingresar|clave\s+de\s+acceso|notificaciones\s+sms|mensajes?\s+sms)\b/i.test(
+      p
+    );
+
+  // Exclude cases that explicitly ask for a product-dependent financial operation (pago, reversión, cuota, cupo, diferido, cobro, cancelación)
+  const hasProductDependentFinancialAction =
+    /\b(?:revers\w*|reaplic\w*|diferir|rediferir|aumento\s+de\s+cupo|disminucion\s+de\s+cupo|cuota\s+de\s+manejo|abono\s+no\s+aplicado|pago\s+no\s+aplicado|pago\s+doble|cobro\s+doble|reestructur\w*|refinanci\w*|acuerdo\s+de\s+pago)\b/i.test(
+      p
+    );
+
+  return (
+    (isDocOrExtractRequest || isContactUpdateRequest || isServiceOrDelayRequest || isDigitalChannelRequest) &&
+    !hasProductDependentFinancialAction
+  );
+}
+
+/**
  * Shared REGLA A analyzer: distinguishes TARJETA DE CRÉDITO vs CRÉDITOS / CARTERA.
+ * - Si el texto declara explícitamente "Producto: <nombre>" (CRM), ese producto tiene precedencia sobre palabras sueltas.
+ * - Neutraliza "compra(s) de cartera", "oferta de compra de cartera" y "consolidación de deuda/cartera" antes de revisar cartera.
  * - Señales de tarjeta y ninguna de cartera -> TARJETA (nunca CARTERA).
  * - Señales de ambas -> decide por el producto sobre el que se pide la acción;
- *   si no se puede determinar, marca esAmbiguo = true (Revisión humana).
+ *   si no se puede determinar, marca esAmbiguo = true (Revisión humana si la categoría depende del producto).
  */
 export function analizarProductoTarjetaVsCartera(
   texto: string,
   submotivo?: string,
   producto?: string
 ): AnalisisProductoTarjetaCartera {
+  // 0. Explicit CRM "Producto: <nombre>" declaration takes precedence over loose words
+  const declaredCrm = extractDeclaredCrmProduct(texto);
+  if (declaredCrm) {
+    if (declaredCrm.kind === 'TARJETA') {
+      return {
+        tieneTarjeta: true,
+        tieneCartera: false,
+        esTarjeta: true,
+        esCartera: false,
+        esAmbiguo: false
+      };
+    }
+    if (declaredCrm.kind === 'CARTERA') {
+      return {
+        tieneTarjeta: false,
+        tieneCartera: true,
+        esTarjeta: false,
+        esCartera: true,
+        esAmbiguo: false
+      };
+    }
+  }
+
   const normTexto = stripForCardAndCarteraChecks(texto);
   const normSub = stripForCardAndCarteraChecks(submotivo || '');
   const normProd = stripForCardAndCarteraChecks(producto || '');
@@ -1287,7 +1506,8 @@ export function analizarProductoTarjetaVsCartera(
     normProd === 'tarjeta credito' ||
     normProd === 'tc' ||
     normProd === 'tdc' ||
-    /\btarjetas?\s+(de\s+)?credito\b/i.test(normProd);
+    /\btarjetas?\s+(de\s+)?credito\b/i.test(normProd) ||
+    /\b(?:signature|platinum|black)\b/i.test(normProd);
 
   const productoEsCartera =
     hasCarteraSignalInFragment(normProd) && !productoEsTC;
@@ -1547,10 +1767,18 @@ export function detectProduct(
     return normalizeProductName(prep.checkedProduct);
   }
 
+  // Explicit CRM "Producto: <nombre>" declaration takes precedence over loose words
+  const declaredCrm = extractDeclaredCrmProduct(desc || '');
+  if (declaredCrm && declaredCrm.normalized) {
+    return normalizeProductName(declaredCrm.normalized);
+  }
+
   const fullText = `${cleanedDesc} ${submotivo || ''} ${productoOriginal || ''}`
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '');
+
+  const sanitizedFullText = sanitizeNonCarteraMentions(fullText);
 
   // 1. CDT (Highest priority for banking investments/certificates)
   // REGLA OBLIGATORIA: Si la descripción limpia del cliente menciona CDT, el producto detectado debe ser CDT.
@@ -1603,28 +1831,28 @@ export function detectProduct(
   }
 
   // Destination credit/cartera products take precedence over source account mentions
-  if (fullText.includes('vivienda') || fullText.includes('hipotecari') || /\b(frech|fresh|french|fresch)\b/i.test(fullText)) {
+  if (sanitizedFullText.includes('vivienda') || sanitizedFullText.includes('hipotecari') || /\b(frech|fresh|french|fresch)\b/i.test(sanitizedFullText)) {
     return 'CRÉDITO DE VIVIENDA';
   }
 
-  if (/\bleasing\b/i.test(fullText)) {
+  if (/\bleasing\b/i.test(sanitizedFullText)) {
     return 'LEASING';
   }
 
-  if (fullText.includes('libre inversion')) {
+  if (sanitizedFullText.includes('libre inversion') || sanitizedFullText.includes('libre destino')) {
     return 'CRÉDITO DE LIBRE INVERSIÓN';
   }
 
-  if (/\brotativo\b/i.test(fullText)) {
+  if (/\brotativo\b/i.test(sanitizedFullText) || /\bcrediservice\b/i.test(sanitizedFullText)) {
     return 'CRÉDITO ROTATIVO';
   }
 
-  // Rule 3a: Whole-word vehicle credit detection (NEVER matches "autorizado", "autorización", "automático")
-  if (hasVehicleCreditMention(fullText)) {
+  // Rule 3a: Whole-word vehicle credit detection (NEVER matches "autorizado", "autorización", "automático", or merchant names)
+  if (hasVehicleCreditMention(sanitizedFullText)) {
     return 'CRÉDITO DE VEHÍCULO';
   }
 
-  if (/\bcredito\s+(?:de\s+)?consumo\b/i.test(fullText) || /\bconsumo\b/i.test(fullText)) {
+  if (/\bcredito\s+(?:de\s+)?consumo\b/i.test(sanitizedFullText) || /\bconsumo\b/i.test(sanitizedFullText)) {
     // Avoid mistaking "consumo no reconocido" (card purchase) for CRÉDITO DE CONSUMO when card/purchase signals exist
     const isCardPurchaseUsage =
       /\bconsumos?\s+(?:no\s+reconocid|desconocid|en\s+comercio|con\s+tarjeta|fraudulent)/i.test(fullText);
@@ -1633,7 +1861,7 @@ export function detectProduct(
     }
   }
 
-  if (/\blibranza\b/i.test(fullText) || fullText.includes('descuento de nomina')) {
+  if (/\blibranza\b/i.test(sanitizedFullText) || sanitizedFullText.includes('descuento de nomina')) {
     return 'LIBRANZA';
   }
 
@@ -1645,18 +1873,18 @@ export function detectProduct(
     return 'CUENTA CORRIENTE';
   }
 
-  if (/\bnomina\b/i.test(fullText)) {
+  if (/\bnomina\b/i.test(sanitizedFullText)) {
     return 'LIBRANZA';
   }
 
   if (
-    /\bcreditos?\b/i.test(fullText) ||
-    /\bprestamos?\b/i.test(fullText) ||
-    fullText.includes('amortizacion') ||
-    fullText.includes('plan de pagos') ||
-    fullText.includes('plan de pago') ||
-    /\bcartera\b/i.test(fullText) ||
-    fullText.includes('obligacion crediticia')
+    /\bcreditos?\b/i.test(sanitizedFullText) ||
+    /\bprestamos?\b/i.test(sanitizedFullText) ||
+    sanitizedFullText.includes('amortizacion') ||
+    sanitizedFullText.includes('plan de pagos') ||
+    sanitizedFullText.includes('plan de pago') ||
+    /\bcartera\b/i.test(sanitizedFullText) ||
+    sanitizedFullText.includes('obligacion crediticia')
   ) {
     return 'CRÉDITO / CARTERA';
   }
@@ -2944,6 +3172,18 @@ export function detectCondicionesCredito(
   const extractEvidence = (keywords: string[]): string => extractCleanKeywordEvidence(text || '', keywords, 180);
 
   // 1. DISAMBIGUATIONS & EXCLUSIONS
+  // Neutralizar "compra(s) de cartera", "oferta de compra de cartera" y "consolidación de deuda/cartera"
+  // como operación de Tarjeta de Crédito (se clasifica en TARJETAS > DIFERIDOS Y FINANCIACIÓN),
+  // salvo que el expediente declare expresamente un crédito de cartera distinto.
+  const isCompraCarteraTC =
+    /\b(?:oferta\s+de\s+)?compras?\s+de\s+cartera\b|\bconsolidacion\s+de\s+(?:deuda|cartera)\b/i.test(full) &&
+    !/\b(?:credito\s+(?:hipotecario|de\s+vivienda|de\s+vehiculo|de\s+consumo|libre\s+(?:inversion|destino)|libranza)|leasing|libranza|crediservice)\b/i.test(
+      sanitizeNonCarteraMentions(full)
+    );
+  if (isCompraCarteraTC) {
+    return { matches: false, subcategoria: '', intencion: '', problema: '', solicitud: '', resumen: '', evidencia: '', producto_detectado: '' };
+  }
+
   // Pure request for contract copy without dispute
   const isContractCopyOnly =
     (full.includes('copia de mi contrato') ||
@@ -4801,16 +5041,19 @@ export function classifyPQRDeterministic(
     preprocessCrmDescription(cleanTextForClassification(extractFullContextText(cleanedRecord))).cleanedText || rawText;
   const fullLower = fullContextText.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-  const detectedProduct = normalizeProductName(
+  const declaredCrmProduct = extractDeclaredCrmProduct(rawOriginal);
+  let detectedProduct = normalizeProductName(
     crmPrep.checkedProduct ||
+      declaredCrmProduct?.normalized ||
       detectProduct(fullContextText, record.submotivo_original || record.resumen_original, record.producto_original)
   );
 
   // =========================================================================
   // REVISIÓN HUMANA (PROTOCOLO PASO 1 / FILTRO PREVIO OBLIGATORIO)
   // Si la descripción está vacía, dice literalmente "Descripción", tiene < 20
-  // caracteres útiles, es ruido, solo remite a anexo/derecho de petición o
-  // menciona únicamente el nombre aislado del producto.
+  // caracteres útiles, queda con < 4 palabras con significado al quitar ruido/
+  // referencias, solo remite a anexo/derecho de petición o menciona únicamente
+  // el nombre aislado del producto.
   // =========================================================================
   const isEssentiallyEmpty =
     cleanAlpha.length === 0 ||
@@ -4850,6 +5093,7 @@ export function classifyPQRDeterministic(
       confianza: 30,
       requiere_revision_humana: true,
       motivo_de_revision: 'La descripción útil tras limpiar ruido CRM está vacía, dice literalmente "Descripción" o tiene menos de 20 caracteres útiles.',
+      motivo_revision_estandar: 'Sin contenido (revisar adjunto o CRM)',
       producto_detectado: detectedProduct,
       problema_principal: 'Descripción insuficiente para determinar el tema',
       solicitud_cliente: 'Información insuficiente',
@@ -4868,9 +5112,31 @@ export function classifyPQRDeterministic(
       confianza: 35,
       requiere_revision_humana: true,
       motivo_de_revision: 'La descripción únicamente remite a un documento adjunto, anexo o derecho de petición sin explicar producto, hecho ni solicitud de fondo.',
+      motivo_revision_estandar: 'Sin contenido (revisar adjunto o CRM)',
       producto_detectado: detectedProduct,
       problema_principal: 'Remisión exclusiva a adjunto o anexo sin descripción del caso',
       solicitud_cliente: 'No especificada en el texto (requiere revisar adjunto)',
+      evidencia_textual: rawText || rawOriginal
+    };
+  }
+
+  // Separación explícita de "Sin contenido": al quitar referencias/ruido (RE:, RV:, "Damos respuesta a su...",
+  // EXP ANT, radicados, adjunto/se anexa, Documentos: *.pdf/.jpg, Producto asociado, Detalle de tu solicitud)
+  // quedan menos de 4 palabras con significado.
+  if (!internalOpts?.skipMinLengthCheck && isSinContenidoParaClasificar(rawOriginal)) {
+    return {
+      expediente,
+      categoria_principal: 'REVISIÓN HUMANA',
+      subcategoria: 'INFORMACIÓN INSUFICIENTE',
+      resumen_requerimiento: 'Sin contenido sustantivo tras quitar referencias, adjuntos o ruido CRM.',
+      intencion_cliente: 'Sin información suficiente en el texto (revisar adjunto o CRM)',
+      confianza: 35,
+      requiere_revision_humana: true,
+      motivo_de_revision: 'Sin contenido: al quitar referencias, adjuntos y ruido CRM quedan menos de 4 palabras con significado.',
+      motivo_revision_estandar: 'Sin contenido (revisar adjunto o CRM)',
+      producto_detectado: detectedProduct,
+      problema_principal: 'Texto sin contenido sustantivo tras filtrar referencias y ruido CRM',
+      solicitud_cliente: 'Revisar adjunto o detalle completo en CRM',
       evidencia_textual: rawText || rawOriginal
     };
   }
@@ -4921,6 +5187,7 @@ export function classifyPQRDeterministic(
       confianza: 30,
       requiere_revision_humana: true,
       motivo_de_revision: `El caso únicamente menciona ${prodName.toLowerCase()} sin describir ningún hecho, inconveniente o solicitud específica.`,
+      motivo_revision_estandar: 'Sin contenido (revisar adjunto o CRM)',
       producto_detectado: detectedProduct,
       problema_principal: 'Mención de producto sin problema específico',
       solicitud_cliente: 'No especificada',
@@ -5087,18 +5354,32 @@ export function classifyPQRDeterministic(
       lower.includes('no se de que es') ||
       lower.includes('cargo desconocido'));
 
+  const isMerchandiseDisputeTemplate =
+    /\b(?:transacciones?\s+asociad[oa]s?\s+a\s*\[?\s*mercancia\s+no\s+recibida(?:\s+o\s+defectuosa)?\s*\]?|mercancia\s+no\s+recibida\s+o\s+defectuosa)\b/i.test(
+      lower
+    );
+
+  const hasNeverHadProductCue =
+    /\b(?:no\s+(?:haber|ha|he)\s+tenido\s+nunca|nunca\s+(?:haber|ha|he)\s+tenido|nunca\s+(?:tuvo|tuve)\s+(?:ese|esa|este|esta|el|la|un|una)?\s*(?:producto|tarjeta|tc|credito|cuenta|cdt|prestamo|obligacion|leasing|libranza))\b/i.test(
+      lower
+    );
+
   const isFraudManifestation =
     !isNonFraudContext &&
+    !isMerchandiseDisputeTemplate &&
     !isInsuranceDispute &&
     !isCondicionesDispute &&
     !isCuotaManejoDispute &&
     !isCobranzaDispute &&
     !isCreditoDispute &&
     !isCDTOperationalDispute &&
-    (hasExpressFraudDenial || (hasSoftUnknownFraudCue && !isClarificationWithoutFraudDenial));
+    (hasExpressFraudDenial ||
+      hasNeverHadProductCue ||
+      (hasSoftUnknownFraudCue && !isClarificationWithoutFraudDenial));
 
   if (isFraudManifestation) {
     const isTheft =
+      hasNeverHadProductCue ||
       lower.includes('suplantacion') ||
       lower.includes('suplantaron') ||
       lower.includes('clonacion') ||
@@ -5110,17 +5391,18 @@ export function classifyPQRDeterministic(
 
     const sub = isTheft ? 'SUPLANTACIÓN O ROBO' : 'OPERACIÓN NO RECONOCIDA';
     const prodDesc = detectedProduct !== 'NO ESPECIFICADO' ? ` en ${detectedProduct.toLowerCase()}` : '';
+    const fraudConf = hasNeverHadProductCue && !hasExpressFraudDenial ? 85 : 98;
     return {
       expediente,
       categoria_principal: 'FRAUDES',
       subcategoria: sub,
-      resumen_requerimiento: generateConciseSummary(rawText, 'FRAUDES', sub, detectedProduct, `Cliente no reconoce compra u operación registrada${prodDesc}.`),
-      intencion_cliente: 'Cliente manifiesta desconocimiento o no autorización de operación o producto',
-      confianza: 98,
+      resumen_requerimiento: generateConciseSummary(rawText, 'FRAUDES', sub, detectedProduct, hasNeverHadProductCue ? `Cliente manifiesta no haber tenido nunca el producto reportado${prodDesc}.` : `Cliente no reconoce compra u operación registrada${prodDesc}.`),
+      intencion_cliente: hasNeverHadProductCue ? 'Cliente niega haber tenido o contratado el producto (posible suplantación)' : 'Cliente manifiesta desconocimiento o no autorización de operación o producto',
+      confianza: fraudConf,
       requiere_revision_humana: false,
       producto_detectado: detectedProduct,
-      problema_principal: `Operación o compra no reconocida por el cliente${prodDesc}`,
-      solicitud_cliente: 'Bloqueo, investigación y reverso de la transacción desconocida',
+      problema_principal: hasNeverHadProductCue ? `Posible suplantación: cliente afirma no haber tenido nunca el producto${prodDesc}` : `Operación o compra no reconocida por el cliente${prodDesc}`,
+      solicitud_cliente: 'Bloqueo, investigación y reverso de la transacción o producto desconocido',
       evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
     };
   }
@@ -5572,13 +5854,14 @@ export function classifyPQRDeterministic(
   // PRIORIDAD 8: REGLAS ESPECÍFICAS DE TARJETAS, PAGOS, EMBARGOS Y OPERATIVAS
   // =========================================================================
 
-  // 8.1 EMBARGOS (Judiciales reales: desembargos, oficios, juzgado)
-  // ¡NUNCA confundir "sin embargo" con un embargo financiero!
+  // 8.1 EMBARGOS (Judiciales reales: embargo, desembargo, oficio judicial, juzgado)
+  // ¡NUNCA confundir "sin embargo" ni "pignorado" con un embargo financiero!
   const isRealEmbargo =
     textWithoutSinEmbargo.includes('desembargo') ||
     textWithoutSinEmbargo.includes('levantar embargo') ||
     textWithoutSinEmbargo.includes('levantamiento de embargo') ||
     textWithoutSinEmbargo.includes('medida cautelar') ||
+    textWithoutSinEmbargo.includes('oficio judicial') ||
     textWithoutSinEmbargo.includes('juzgado') ||
     textWithoutSinEmbargo.includes('orden judicial') ||
     textWithoutSinEmbargo.includes('cuenta embargada') ||
@@ -5603,13 +5886,19 @@ export function classifyPQRDeterministic(
     };
   }
 
-  // 8.15 REGLA A: Ambigüedad real entre TARJETA DE CRÉDITO y CRÉDITOS / CARTERA (menciona ambos sin aclarar sobre cuál producto pide la acción)
+  // 8.15 REGLA A: Ambigüedad real entre TARJETA DE CRÉDITO y CRÉDITOS / CARTERA
+  // Solo marca ambiguo cuando haya señales reales de ambos productos Y la categoría cambiaría según cuál sea.
+  // Si el pedido no depende del producto (extractos, historial, certificados, paz y salvo, etc.),
+  // clasifica por el pedido y asigna producto_detectado = "VARIOS".
   const productoTcCartera = analizarProductoTarjetaVsCartera(
-    rawText,
+    rawOriginal,
     record.submotivo_original || record.resumen_original || '',
     detectedProduct
   );
-  if (productoTcCartera.esAmbiguo) {
+  const isMultiProductAgnostic = productoTcCartera.esAmbiguo && isProductAgnosticRequest(rawText);
+  if (isMultiProductAgnostic) {
+    detectedProduct = 'VARIOS';
+  } else if (productoTcCartera.esAmbiguo) {
     return {
       expediente,
       categoria_principal: 'REVISIÓN HUMANA',
@@ -5625,10 +5914,34 @@ export function classifyPQRDeterministic(
       confianza: 45,
       requiere_revision_humana: true,
       motivo_de_revision:
-        'El expediente menciona señales tanto de tarjeta de crédito como de crédito/cartera y no permite determinar con certeza sobre cuál producto se solicita la acción.',
+        'Producto ambiguo: el expediente menciona señales reales tanto de tarjeta de crédito como de crédito/cartera y la categoría depende del producto.',
+      motivo_revision_estandar: 'Producto ambiguo',
       producto_detectado: 'NO ESPECIFICADO',
       problema_principal: 'Ambigüedad de producto entre tarjeta de crédito y obligación de cartera',
       solicitud_cliente: 'Confirmar el producto específico sobre el cual aplica la solicitud',
+      evidencia_textual: extractCleanEvidence(rawOriginal)
+    };
+  }
+
+  // Plantilla explícita de mercancía no recibida o defectuosa (antes de PAGOS y FRAUDES)
+  if (isMerchandiseDisputeTemplate) {
+    return {
+      expediente,
+      categoria_principal: 'TARJETAS',
+      subcategoria: 'COMPRAS Y DEVOLUCIONES',
+      resumen_requerimiento: generateConciseSummary(
+        rawText,
+        'TARJETAS',
+        'COMPRAS Y DEVOLUCIONES',
+        detectedProduct !== 'NO ESPECIFICADO' ? detectedProduct : 'TARJETA DE CRÉDITO',
+        'Cliente reporta transacciones asociadas a mercancía no recibida o defectuosa.'
+      ),
+      intencion_cliente: 'Disputa comercial por mercancía no recibida o defectuosa en tarjeta',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: detectedProduct !== 'NO ESPECIFICADO' ? detectedProduct : 'TARJETA DE CRÉDITO',
+      problema_principal: 'Transacción comercial asociada a mercancía no recibida o defectuosa',
+      solicitud_cliente: 'Gestión de contracargo o devolución por mercancía no recibida o defectuosa',
       evidencia_textual: extractCleanEvidence(rawOriginal)
     };
   }
@@ -5950,6 +6263,34 @@ export function classifyPQRDeterministic(
     };
   }
 
+  // 8.4b TARJETA: Compra de cartera / Oferta de compra de cartera / Consolidación de deuda o cartera
+  // Neutraliza "compra(s) de cartera" y "consolidación de deuda/cartera" como producto de tarjeta -> DIFERIDOS Y FINANCIACIÓN.
+  const isCompraDeCarteraTC =
+    /\b(?:oferta\s+de\s+)?compras?\s+de\s+cartera\b/i.test(lower) ||
+    /\bconsolidacion\s+de\s+(?:deuda|cartera)\b/i.test(lower);
+
+  if (isCompraDeCarteraTC) {
+    return {
+      expediente,
+      categoria_principal: 'TARJETAS',
+      subcategoria: 'DIFERIDOS Y FINANCIACIÓN',
+      resumen_requerimiento: generateConciseSummary(
+        rawText,
+        'TARJETAS',
+        'DIFERIDOS Y FINANCIACIÓN',
+        'TARJETA DE CRÉDITO',
+        'Cliente solicita información o gestión sobre compra de cartera o consolidación de deuda en tarjeta.'
+      ),
+      intencion_cliente: 'Gestión de compra de cartera o consolidación de deuda con tarjeta de crédito',
+      confianza: 94,
+      requiere_revision_humana: false,
+      producto_detectado: 'TARJETA DE CRÉDITO',
+      problema_principal: 'Compra de cartera o consolidación de deuda/cartera en tarjeta de crédito',
+      solicitud_cliente: 'Gestión, aplicación o aclaración de oferta de compra de cartera en tarjeta',
+      evidencia_textual: extractCleanEvidence(rawOriginal)
+    };
+  }
+
   // 8.5 TARJETA: Devolución de compras, reembolsos, cobros y transacciones comerciales con tarjeta
   const hasRefundWord =
     lower.includes('devolucion') ||
@@ -6031,6 +6372,7 @@ export function classifyPQRDeterministic(
         lower.includes('pasar a cuotas') ||
         /pasar\s+a\s+\d+\s+cuotas/.test(lower) ||
         /diferir\s+a\s+\d+\s+cuotas/.test(lower) ||
+        /cambiar\s+(?:a\s+)?\d+\s+cuotas/.test(lower) ||
         lower.includes('una sola cuota') ||
         lower.includes('a 1 cuota') ||
         lower.includes('numero de cuotas') ||
@@ -6370,16 +6712,25 @@ export function classifyPQRDeterministic(
     };
   }
 
-  // 8.14 CRÉDITOS / CARTERA: Acuerdos de pago y reestructuración de créditos (excluye tarjetas de crédito)
+  // 8.14 CRÉDITOS / CARTERA: Acuerdos de pago y reestructuración de créditos (excluye tarjetas de crédito y pedidos independientes del producto)
+  const lowerSanitizedFor814 = sanitizeNonCarteraMentions(lower);
+  const hasPriority9SpecificOverride =
+    /\bestractos?\b/i.test(lower) ||
+    /\b(?:documento\s+que\s+diga\s+que\s+esta\s+al\s+dia|seguimiento\s+urgente|no\s+tiene\s+respuesta|no\s+me\s+vuelva\s+a\s+llegar\s+informacion|correo\s+de\s+otro\s+titular|no\s+realizo\s+(?:una\s+|la\s+)?(?:transaccion|trx))\b/i.test(
+      lower
+    );
+
   if (
     !isCardPrimary &&
+    !isMultiProductAgnostic &&
+    !hasPriority9SpecificOverride &&
     (lower.includes('acuerdo de pago') ||
       lower.includes('refinanc') ||
       lower.includes('alivio financiero') ||
       lower.includes('reestructuracion') ||
       textWithoutTarjetaCredito.includes('credito') ||
-      lower.includes('cartera') ||
-      lower.includes('prestamo') ||
+      /\bcartera\b/i.test(lowerSanitizedFor814) ||
+      /\bprestamos?\b/i.test(lowerSanitizedFor814) ||
       lower.includes('libranza') ||
       lower.includes('hipotecario'))
   ) {
@@ -6584,6 +6935,343 @@ export function classifyPQRDeterministic(
     };
   }
 
+  // =========================================================================
+  // PRIORIDAD 9 (REGLAS NUEVAS ANTES DE OTRAS)
+  // Texto normalizado sin tildes y tolerando errores de escritura (estractos,
+  // solcita, soilcita, trx, tc). Las menciones de Itaú o migración son contexto:
+  // clasifica por la afectación real.
+  // =========================================================================
+  const p9 = normalizeForPriority9(rawText);
+  const p9WithoutSinEmbargo = p9.replace(/\bsin\s+embargo\b/g, ' ');
+  const p9Product = detectedProduct;
+  const p9CardProduct = p9Product !== 'NO ESPECIFICADO' ? p9Product : 'TARJETA DE CRÉDITO';
+
+  // 9.1 "no haber tenido nunca <producto>" -> FRAUDES > SUPLANTACIÓN O ROBO, confianza 85
+  if (
+    !isNonFraudContext &&
+    /\b(?:no\s+(?:haber|ha|he)\s+tenido\s+nunca|nunca\s+(?:haber|ha|he)\s+tenido|nunca\s+(?:tuvo|tuve)\s+(?:ese|esa|este|esta|el|la|un|una)?\s*(?:producto|tarjeta|tc|credito|cuenta|cdt|prestamo|obligacion|leasing|libranza))\b/i.test(
+      p9
+    )
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'FRAUDES',
+      subcategoria: 'SUPLANTACIÓN O ROBO',
+      resumen_requerimiento: generateConciseSummary(rawText, 'FRAUDES', 'SUPLANTACIÓN O ROBO', p9Product, 'Cliente afirma no haber tenido nunca el producto reportado.'),
+      intencion_cliente: 'Denuncia de producto no solicitado ni contratado (posible suplantación)',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9Product,
+      problema_principal: 'Posible suplantación por producto que el cliente nunca tuvo',
+      solicitud_cliente: 'Investigación por suplantación y cancelación del producto desconocido',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.2 "transacciones asociados a [MERCANCÍA NO RECIBIDA O DEFECTUOSA]" -> TARJETAS > COMPRAS Y DEVOLUCIONES, confianza 85
+  if (
+    /\b(?:transacciones?\s+asociad[oa]s?\s+a\s*\[?\s*mercancia\s+no\s+recibida(?:\s+o\s+defectuosa)?\s*\]?|mercancia\s+no\s+recibida|mercancia\s+defectuosa)\b/i.test(
+      p9
+    )
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'TARJETAS',
+      subcategoria: 'COMPRAS Y DEVOLUCIONES',
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'COMPRAS Y DEVOLUCIONES', p9CardProduct, 'Cliente reporta transacción asociada a mercancía no recibida o defectuosa.'),
+      intencion_cliente: 'Disputa comercial por mercancía no recibida o defectuosa',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9CardProduct,
+      problema_principal: 'Transacción comercial por mercancía no recibida o defectuosa',
+      solicitud_cliente: 'Contracargo o devolución de compra por incumplimiento del comercio',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.3 "no realizó una transacción", "no reconoce", "desconoce" -> FRAUDES > OPERACIÓN NO RECONOCIDA, confianza 85
+  if (
+    !isNonFraudContext &&
+    (/\bno\s+realizo\s+(?:una\s+|la\s+|esta\s+|esa\s+)?(?:transaccion|operacion|compra|retiro|transferencia|movimiento)\b/i.test(p9) ||
+      /\b(?:no\s+reconoce|no\s+reconozco|desconoce|desconozco)\b/i.test(p9))
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'FRAUDES',
+      subcategoria: 'OPERACIÓN NO RECONOCIDA',
+      resumen_requerimiento: generateConciseSummary(rawText, 'FRAUDES', 'OPERACIÓN NO RECONOCIDA', p9Product, 'Cliente manifiesta que no realizó o desconoce una transacción.'),
+      intencion_cliente: 'Reclamación por transacción no realizada o desconocida',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9Product,
+      problema_principal: 'Transacción u operación no reconocida por el titular',
+      solicitud_cliente: 'Investigación y reversión de transacción no reconocida',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.4 Listados "- Transacciones: Descripción: ... Valor ... Código" -> FRAUDES > OPERACIÓN NO RECONOCIDA, confianza 70
+  if (
+    !isNonFraudContext &&
+    /(?:^|[\s\-•])transacciones?\s*:\s*[^]*?descripcion\s*:[^]*?\bvalor\b[^]*?\bcodigo\b/i.test(p9)
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'FRAUDES',
+      subcategoria: 'OPERACIÓN NO RECONOCIDA',
+      resumen_requerimiento: generateConciseSummary(rawText, 'FRAUDES', 'OPERACIÓN NO RECONOCIDA', p9CardProduct, 'Listado estructurado de transacciones reportadas por el cliente para investigación.'),
+      intencion_cliente: 'Reporte estructurado de transacciones presuntamente no reconocidas',
+      confianza: 70,
+      requiere_revision_humana: false,
+      producto_detectado: p9CardProduct,
+      problema_principal: 'Listado de transacciones reportadas con valor y código de autorización',
+      solicitud_cliente: 'Validación e investigación de las transacciones relacionadas',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.5 "está intentando realizar la transacción ... error", compra rechazada -> TARJETAS > PLÁSTICO Y BLOQUEO, confianza 80
+  if (
+    (/\b(?:esta\s+intentando|intentando|intenta|intento)\s+realizar\s+(?:la\s+|una\s+)?(?:transaccion|compra|operacion)\b[^]*?\b(?:error|rechaz\w*|declin\w*|fall\w*|no\s+pasa|no\s+permite)\b/i.test(p9) ||
+      /\bcompra\s+rechazada\b/i.test(p9) ||
+      /\btransaccion\s+rechazada\b/i.test(p9))
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'TARJETAS',
+      subcategoria: 'PLÁSTICO Y BLOQUEO',
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'PLÁSTICO Y BLOQUEO', p9CardProduct, 'Cliente reporta error o rechazo al intentar realizar una compra o transacción con tarjeta.'),
+      intencion_cliente: 'Habilitación de tarjeta por rechazo o error al intentar transaccionar',
+      confianza: 80,
+      requiere_revision_humana: false,
+      producto_detectado: p9CardProduct,
+      problema_principal: 'Rechazo o error al intentar realizar transacción/compra con tarjeta',
+      solicitud_cliente: 'Validar estado del plástico y habilitar la tarjeta para compras',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.6 Tarjeta no entregada, no llegó, no migrada, reexpedir, perdió, nueva tarjeta -> TARJETAS > PLÁSTICO Y BLOQUEO
+  if (
+    /\b(?:no\s+(?:fue\s+|ha\s+sido\s+)?entregada|no\s+(?:le\s+|me\s+)?(?:llego|ha\s+llegado)|no\s+(?:fue\s+)?migrada|reexpedir|reexpedicion|perdio|perdi\s+(?:mi|la)\s+tarjeta|nueva\s+tarjeta)\b/i.test(
+      p9
+    ) &&
+    (/\b(?:tarjeta|tc|tdc|plastico|visa|mastercard|signature|black|platinum)\b/i.test(p9) || p9Product === 'TARJETA DE CRÉDITO' || p9Product === 'TARJETA DÉBITO')
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'TARJETAS',
+      subcategoria: 'PLÁSTICO Y BLOQUEO',
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'PLÁSTICO Y BLOQUEO', p9CardProduct, 'Cliente solicita entrega, migración, reexpedición o nueva tarjeta.'),
+      intencion_cliente: 'Gestión de entrega, reexpedición o reemplazo físico de tarjeta',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9CardProduct,
+      problema_principal: 'Tarjeta no entregada, no migrada, extraviada o pendiente de reexpedición',
+      solicitud_cliente: 'Entrega, reexpedición o emisión de nueva tarjeta',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.7 Diferir o cambiar a N cuotas -> TARJETAS > DIFERIDOS Y FINANCIACIÓN
+  if (/\b(?:diferir|rediferir|cambiar|pasar)\b[^.;\n]{0,30}\ba\s+\d+\s+cuotas?\b/i.test(p9) || /\bdiferir\b/i.test(p9)) {
+    return {
+      expediente,
+      categoria_principal: 'TARJETAS',
+      subcategoria: 'DIFERIDOS Y FINANCIACIÓN',
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'DIFERIDOS Y FINANCIACIÓN', p9CardProduct, 'Cliente solicita diferir o cambiar el número de cuotas de su tarjeta.'),
+      intencion_cliente: 'Cambio de plazo o diferido de compras a cuotas',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9CardProduct,
+      problema_principal: 'Ajuste de cuotas o diferido en tarjeta de crédito',
+      solicitud_cliente: 'Diferir o modificar el número de cuotas seleccionado',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.8 Cupo, aumento o disminución -> TARJETAS > CUPO Y AVANCES
+  if (/\bcupo\b/i.test(p9) || /\b(?:aumento|aumentar|disminucion|disminuir|reduccion|reducir)\s+(?:de\s+|del\s+)?(?:cupo|limite)\b/i.test(p9)) {
+    return {
+      expediente,
+      categoria_principal: 'TARJETAS',
+      subcategoria: 'CUPO Y AVANCES',
+      resumen_requerimiento: generateConciseSummary(rawText, 'TARJETAS', 'CUPO Y AVANCES', p9CardProduct, 'Cliente solicita ajuste, aumento o disminución de cupo en tarjeta.'),
+      intencion_cliente: 'Gestión de cupo (aumento, disminución o disponibilidad)',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9CardProduct,
+      problema_principal: 'Solicitud sobre cupo de tarjeta de crédito',
+      solicitud_cliente: 'Aumento, disminución o revisión del cupo asignado',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.9 Extractos, historial, consolidado, detalle de movimientos, copia -> INFORMACIÓN Y DOCUMENTOS > EXTRACTOS Y DOCUMENTOS
+  if (
+    /\b(?:extractos?|historial|consolidado|detalle\s+de\s+movimientos|detalle\s+de\s+transacciones|copia\s+de(?:l|la|los|las)?\s+\w+)\b/i.test(
+      p9
+    ) ||
+    (/\bcopia\b/i.test(p9) && !/\b(?:certificado|paz\s+y\s+salvo|constancia)\b/i.test(p9))
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'INFORMACIÓN Y DOCUMENTOS',
+      subcategoria: 'EXTRACTOS Y DOCUMENTOS',
+      resumen_requerimiento: generateConciseSummary(rawText, 'INFORMACIÓN Y DOCUMENTOS', 'EXTRACTOS Y DOCUMENTOS', p9Product, 'Cliente solicita extractos, historial, consolidado, detalle de movimientos o copia documental.'),
+      intencion_cliente: 'Obtención de extractos, historial, consolidado o copia de documentos',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9Product,
+      problema_principal: 'Solicitud de extractos, historial, consolidado o copia documental',
+      solicitud_cliente: 'Envío de los extractos, historial o documentos solicitados',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.10 Certificado, constancia, paz y salvo, "documento que diga que está al día" -> INFORMACIÓN Y DOCUMENTOS > CERTIFICADOS Y PAZ Y SALVO
+  if (
+    /\b(?:certificad\w*|constancia|paz\s+y\s+salvo|documento\s+que\s+(?:diga|certifique|conste|acredite)\s+que\s+esta\s+al\s+dia|estar\s+al\s+dia\s+en\s+sus?\s+obligaciones)\b/i.test(
+      p9
+    )
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'INFORMACIÓN Y DOCUMENTOS',
+      subcategoria: 'CERTIFICADOS Y PAZ Y SALVO',
+      resumen_requerimiento: generateConciseSummary(rawText, 'INFORMACIÓN Y DOCUMENTOS', 'CERTIFICADOS Y PAZ Y SALVO', p9Product, 'Cliente solicita certificado, constancia o paz y salvo de estar al día.'),
+      intencion_cliente: 'Expedición de certificado, constancia o paz y salvo',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9Product,
+      problema_principal: 'Solicitud de certificado, constancia o documento de paz y salvo',
+      solicitud_cliente: 'Expedir y enviar el certificado o constancia solicitada',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.11 "no tiene respuesta", "seguimiento urgente", requerimiento sin responder -> SERVICIO / ATENCIÓN > TIEMPOS DE RESPUESTA
+  if (
+    /\b(?:no\s+tiene\s+respuesta|seguimiento\s+urgente|requerimiento\s+sin\s+responder|caso\s+sin\s+responder|solicitud\s+sin\s+responder|sin\s+respuesta\s+oportuna)\b/i.test(
+      p9
+    )
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'SERVICIO / ATENCIÓN',
+      subcategoria: 'TIEMPOS DE RESPUESTA',
+      resumen_requerimiento: generateConciseSummary(rawText, 'SERVICIO / ATENCIÓN', 'TIEMPOS DE RESPUESTA', p9Product, 'Cliente reporta requerimiento sin respuesta o solicita seguimiento urgente.'),
+      intencion_cliente: 'Seguimiento urgente o respuesta a requerimiento pendiente',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9Product,
+      problema_principal: 'Requerimiento sin respuesta o solicitud de seguimiento urgente',
+      solicitud_cliente: 'Emitir respuesta prioritaria al caso pendiente',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.12 Gerente, asesor, reasignación, mala atención -> SERVICIO / ATENCIÓN > ATENCIÓN ASESOR Y SUCURSAL
+  if (/\b(?:gerente|asesor\w*|reasignacion|reasignar|mala\s+atencion|mal\s+trato)\b/i.test(p9)) {
+    return {
+      expediente,
+      categoria_principal: 'SERVICIO / ATENCIÓN',
+      subcategoria: 'ATENCIÓN ASESOR Y SUCURSAL',
+      resumen_requerimiento: generateConciseSummary(rawText, 'SERVICIO / ATENCIÓN', 'ATENCIÓN ASESOR Y SUCURSAL', p9Product, 'Cliente solicita reasignación de gerente/asesor o reporta inconformidad con la atención.'),
+      intencion_cliente: 'Gestión de atención comercial, gerente, asesor o reasignación',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9Product,
+      problema_principal: 'Inconformidad con atención o solicitud de gerente/asesor',
+      solicitud_cliente: 'Reasignación de ejecutivo o mejora en la atención brindada',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.13 "no me vuelva a llegar información", correo de otro titular, cambio de correo -> ACTUALIZACIÓN DE DATOS > DATOS DE CONTACTO
+  if (
+    /\b(?:no\s+(?:me\s+|le\s+)?vuelva\s+a\s+llegar\s+informacion|deje\s+de\s+llegar\s+informacion|correo\s+de\s+otro\s+titular|correos?\s+de\s+terceros?|no\s+soy\s+el\s+titular|cambio\s+de\s+correo|cambiar\s+(?:el\s+|mi\s+)?correo|eliminar\s+mi\s+correo)\b/i.test(
+      p9
+    )
+  ) {
+    return {
+      expediente,
+      categoria_principal: 'ACTUALIZACIÓN DE DATOS',
+      subcategoria: 'DATOS DE CONTACTO',
+      resumen_requerimiento: generateConciseSummary(rawText, 'ACTUALIZACIÓN DE DATOS', 'DATOS DE CONTACTO', p9Product, 'Cliente solicita cambio o desvinculación de correo electrónico o datos de contacto.'),
+      intencion_cliente: 'Actualización o corrección de correo electrónico / datos de contacto',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9Product,
+      problema_principal: 'Recepción indebida de comunicaciones o solicitud de cambio de correo',
+      solicitud_cliente: 'Actualizar o desvincular el correo electrónico en los registros del banco',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.14 SMS, notificaciones, app, clave -> CANALES DIGITALES > BANCA MÓVIL Y VIRTUAL
+  if (/\b(?:sms|notificacion(?:es)?|app|clave)\b/i.test(p9)) {
+    return {
+      expediente,
+      categoria_principal: 'CANALES DIGITALES',
+      subcategoria: 'BANCA MÓVIL Y VIRTUAL',
+      resumen_requerimiento: generateConciseSummary(rawText, 'CANALES DIGITALES', 'BANCA MÓVIL Y VIRTUAL', p9Product !== 'NO ESPECIFICADO' ? p9Product : 'CANALES DIGITALES', 'Cliente reporta novedad con SMS, notificaciones, app o clave digital.'),
+      intencion_cliente: 'Soporte sobre notificaciones SMS, app o clave de canales digitales',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9Product !== 'NO ESPECIFICADO' ? p9Product : 'CANALES DIGITALES',
+      problema_principal: 'Novedad en notificaciones SMS, app o clave de acceso',
+      solicitud_cliente: 'Habilitar o corregir notificaciones, acceso en app o clave',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.15 "embargo", "desembargo", "oficio judicial" -> EMBARGOS (SOLO si aparecen esas palabras; "pignorado" NO es embargo)
+  if (
+    /\b(?:embargo|desembargo|oficio\s+judicial)\b/i.test(p9WithoutSinEmbargo)
+  ) {
+    const isDesemb = /\bdesembargo\b/i.test(p9WithoutSinEmbargo);
+    const sub = isDesemb ? 'DESEMBARGO' : 'APLICACIÓN DE EMBARGO';
+    return {
+      expediente,
+      categoria_principal: 'EMBARGOS',
+      subcategoria: sub,
+      resumen_requerimiento: generateConciseSummary(rawText, 'EMBARGOS', sub, p9Product, `Cliente radica solicitud o consulta de ${sub.toLowerCase()} por oficio judicial.`),
+      intencion_cliente: 'Gestión judicial de embargo o desembargo',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: p9Product,
+      problema_principal: 'Medida de embargo, desembargo u oficio judicial',
+      solicitud_cliente: isDesemb ? 'Aplicar levantamiento de embargo' : 'Informar o tramitar oficio judicial de embargo',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
+  // 9.16 Garantía prendaria ("pignorado", "levantamiento de prenda", "despignoración") -> CRÉDITOS / CARTERA (nunca EMBARGOS)
+  if (
+    /\b(?:pignorad[oa]|despignoraci[oó]n|despignorar|levantamiento\s+de\s+prenda|cancelaci[oó]n\s+de\s+prenda)\b/i.test(p9)
+  ) {
+    const prendaProd =
+      p9Product !== 'NO ESPECIFICADO'
+        ? p9Product
+        : /\b(?:automotor|vehiculo|carro|moto|camioneta)\b/i.test(p9)
+          ? 'CRÉDITO DE VEHÍCULO'
+          : 'CRÉDITO / CARTERA';
+    return {
+      expediente,
+      categoria_principal: 'CRÉDITOS / CARTERA',
+      subcategoria: 'ESTADO DE OBLIGACIÓN / SALDOS',
+      resumen_requerimiento: generateConciseSummary(rawText, 'CRÉDITOS / CARTERA', 'ESTADO DE OBLIGACIÓN / SALDOS', prendaProd, 'Cliente solicita trámite o información sobre levantamiento de prenda o bien pignorado.'),
+      intencion_cliente: 'Gestión de levantamiento de prenda o estado de garantía prendaria del crédito',
+      confianza: 85,
+      requiere_revision_humana: false,
+      producto_detectado: prendaProd,
+      problema_principal: 'Trámite de levantamiento de prenda o bien pignorado',
+      solicitud_cliente: 'Informar estado o gestionar levantamiento de prenda / despignoración',
+      evidencia_textual: extractCoreEvidence(rawOriginal, rawText)
+    };
+  }
+
   // 8.20 CONTROL DE OTRAS: Saldos, movimientos, retiros en cajero y derechos de petición residuales
   if (
     lower.includes('saldo') ||
@@ -6624,9 +7312,9 @@ export function classifyPQRDeterministic(
   }
 
   // =========================================================================
-  // PRIORIDAD 9: CASO ATÍPICO LEGÍTIMO O NO INTERPRETABLE (OTRAS)
-  // PROTOCOLO PASO 5: Todo expediente en OTRAS / CASOS ATÍPICOS se calibra con
-  // NIVEL DE CONFIANZA = "BAJO" y REQUIERE REVISIÓN = "SI".
+  // RESPALDO OTRAS: CASO ATÍPICO LEGÍTIMO O FUERA DE CATÁLOGO
+  // Todo caso que llega a OTRAS queda con Motivo de revisión = "Fuera de catálogo"
+  // y motivo_permanencia_otras con una frase concreta del caso.
   // =========================================================================
   if (cleanAlpha.length >= 25) {
     const otrasDetail = buildConcreteOtrasReason(rawText, detectedProduct);
@@ -6640,7 +7328,8 @@ export function classifyPQRDeterministic(
       requiere_revision_humana: true,
       motivo_de_revision:
         otrasDetail.motivoRevision ||
-        'Caso clasificado en OTRAS / CASOS ATÍPICOS; requiere validación humana.',
+        'Fuera de catálogo: caso atípico que requiere validación humana.',
+      motivo_revision_estandar: 'Fuera de catálogo',
       producto_detectado: detectedProduct,
       problema_principal: otrasDetail.problema,
       solicitud_cliente: otrasDetail.esNoInterpretable
@@ -6663,6 +7352,9 @@ export function classifyPQRDeterministic(
     confianza: 30,
     requiere_revision_humana: true,
     motivo_de_revision: 'El caso no contiene detalles suficientes para clasificarlo con certeza.',
+    motivo_revision_estandar: isSinContenidoParaClasificar(rawOriginal)
+      ? 'Sin contenido (revisar adjunto o CRM)'
+      : 'Baja confianza',
     producto_detectado: detectedProduct,
     problema_principal: 'Información insuficiente para clasificar',
     solicitud_cliente: 'No especificada',
@@ -6998,7 +7690,8 @@ export function validateClassificationConsistency(
         confianza: 45,
         requiere_revision_humana: true,
         motivo_de_revision:
-          'El expediente menciona tarjeta de crédito y cartera/crédito sin precisar sobre cuál producto se solicita la acción.',
+          'Producto ambiguo: el expediente menciona tarjeta de crédito y cartera/crédito sin precisar sobre cuál producto se solicita la acción.',
+        motivo_revision_estandar: 'Producto ambiguo',
         existe_inconsistencia: 'SI',
         motivo_inconsistencia:
           'Regla A: ambigüedad entre tarjeta de crédito y cartera; enviado a Revisión humana.'
@@ -7422,9 +8115,17 @@ export function buildPQRSAnalysis(
   if (forceLowConfidenceAndReview) {
     conf = Math.min(conf, 45);
   } else {
-    // Solo asigna CONFIANZA = "ALTO" (>= 85) cuando el producto, el hecho y la petición coincidan sin contradicciones
+    // Solo asigna CONFIANZA = "ALTO" (>= 85) cuando el producto (si la categoría depende de él), el hecho y la petición coincidan sin contradicciones
+    const isProductIndependentCategory =
+      catPrincipal === 'FRAUDES' ||
+      catPrincipal === 'SERVICIO / ATENCIÓN' ||
+      catPrincipal === 'INFORMACIÓN Y DOCUMENTOS' ||
+      catPrincipal === 'CANALES DIGITALES' ||
+      catPrincipal === 'ACTUALIZACIÓN DE DATOS' ||
+      catPrincipal === 'EMBARGOS' ||
+      catPrincipal === 'PSE';
     const hasMissingProductOrContradiction =
-      productoNormalizado === 'NO ESPECIFICADO' ||
+      (!isProductIndependentCategory && productoNormalizado === 'NO ESPECIFICADO') ||
       validated.existe_inconsistencia === 'SI' ||
       validated.requiere_revision_humana;
     if (hasMissingProductOrContradiction && conf >= 85) {
@@ -7471,10 +8172,27 @@ export function buildPQRSAnalysis(
     conflictCheck.reason ||
     validated.motivo_de_revision ||
     (catPrincipal === 'OTRAS'
-      ? 'Expediente clasificado en OTRAS / CASOS ATÍPICOS; requiere revisión humana.'
+      ? 'Fuera de catálogo: expediente clasificado en OTRAS / CASOS ATÍPICOS.'
       : !tipoCasoNormalizado && !isHumanReviewBase
         ? 'Tipo de caso pendiente de confirmación manual.'
         : undefined);
+
+  const motivoRevisionEstandarFinal: MotivoRevisionEstandar | undefined = isHumanReview
+    ? ((validated.motivo_revision_estandar ||
+        getMotivoRevision(
+          {
+            categoria: catPrincipal,
+            categoria_principal: catPrincipal,
+            subcategoria: subcat,
+            confianza: conf,
+            requiere_revision: isHumanReview,
+            requiere_revision_humana: 'SI',
+            motivo_de_revision: motivoRevisionFinal,
+            tipo_caso: tipoCasoNormalizado
+          },
+          record
+        )) || 'Baja confianza')
+    : undefined;
 
   const propuestaRespuesta =
     validated.propuesta_respuesta ||
@@ -7502,6 +8220,7 @@ export function buildPQRSAnalysis(
     requiere_revision_humana: isHumanReview ? 'SI' : 'NO',
     requiere_revision: isHumanReview,
     motivo_de_revision: motivoRevisionFinal,
+    ...(motivoRevisionEstandarFinal ? { motivo_revision_estandar: motivoRevisionEstandarFinal } : {}),
     existe_inconsistencia:
       validated.existe_inconsistencia === 'SI' || conflictCheck.hasConflict ? 'SI' : 'NO',
     posible_inconsistencia: validated.existe_inconsistencia === 'SI' || conflictCheck.hasConflict,
@@ -7525,7 +8244,7 @@ export function buildPQRSAnalysis(
     nivel_confianza: conf >= 85 ? 'Alta' : conf >= 70 ? 'Media' : 'Baja',
     propuesta_respuesta: propuestaRespuesta,
     modelo_ia: 'gemini-4-hydrogen',
-    version_prompt: 'v5.1.0-bdb-protocolo-lectura-obligatoria',
+    version_prompt: 'v5.2.0-iris-reduccion-revision-humana',
     fecha_analisis: new Date().toISOString(),
     estado_revision: 'PENDIENTE',
     etiquetas_informativas: getInformationalTags(record.descripcion_original),

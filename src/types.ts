@@ -96,6 +96,19 @@ export type TipoPQR = 'PETICIÓN' | 'QUEJA' | 'RECLAMO' | 'SOLICITUD';
 
 export type TipoCasoSFC = 'Solicitud' | 'Reclamo';
 
+export type MotivoRevisionEstandar =
+  | 'Sin contenido (revisar adjunto o CRM)'
+  | 'Producto ambiguo'
+  | 'Fuera de catálogo'
+  | 'Baja confianza';
+
+export const MOTIVOS_REVISION_ESTANDAR: readonly MotivoRevisionEstandar[] = [
+  'Sin contenido (revisar adjunto o CRM)',
+  'Producto ambiguo',
+  'Fuera de catálogo',
+  'Baja confianza'
+] as const;
+
 export type OrigenClasificacion =
   | 'CLASIFICACION_INICIAL'
   | 'RECUPERADO_SEGUNDA_VALIDACION'
@@ -164,6 +177,7 @@ export interface PQRSAnalysis {
   hechos_principales?: string;
   sustento_clasificacion?: string;
   motivo_de_revision?: string;
+  motivo_revision_estandar?: MotivoRevisionEstandar;
   existe_inconsistencia?: 'SI' | 'NO';
   evidencia_textual?: string;
   evidencia_clasificacion?: string;

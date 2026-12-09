@@ -270,7 +270,7 @@ runTest('Exportación Excel conserva exactamente las 10 columnas canónicas (inc
   for (const col of CANONICAL_ANALYSIS_COLUMNS) {
     assert.ok(col in row, `Falta columna canónica ${col}`);
   }
-  assert.strictEqual(CANONICAL_ANALYSIS_COLUMNS.length, 10);
+  assert.strictEqual(CANONICAL_ANALYSIS_COLUMNS.length, 11);
   assert.strictEqual(row['CATEGORIA PRINCIPAL'], 'PRODUCTOS');
   assert.strictEqual(row['SUBCATEGORIA IA'], 'CANCELACIÓN DE PRODUCTOS');
   assert.strictEqual(row['Tipo de caso'], 'Solicitud');

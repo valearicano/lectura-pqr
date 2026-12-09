@@ -13,21 +13,54 @@ import {
   Download,
   FileSpreadsheet
 } from 'lucide-react';
-import { EnrichedPQRSRecord } from '../types';
+import { EnrichedPQRSRecord, MotivoRevisionEstandar } from '../types';
 import { getOfficialCatalog } from '../services/catalog';
-import { exportEnrichedExcel } from '../services/excelService';
-import { recordRequiresHumanReview } from '../services/classifierEngine';
+import { exportEnrichedExcel, exportSinContenidoExcel } from '../services/excelService';
+import {
+  getMotivoRevision,
+  isSinContenidoReview,
+  recordRequiresHumanReview,
+  requiresDecisionReview
+} from '../services/classifierEngine';
 
 interface RevisionHumanaViewProps {
   records: EnrichedPQRSRecord[];
   onUpdateRecord: (updated: EnrichedPQRSRecord) => void;
 }
 
+type ReviewFilterKey = 'POR_DECIDIR' | MotivoRevisionEstandar;
+
+const SIN_CONTENIDO_MOTIVO: MotivoRevisionEstandar = 'Sin contenido (revisar adjunto o CRM)';
+
 export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records, onUpdateRecord }) => {
   const catalog = getOfficialCatalog();
-  
-  // Pending review records using the single shared review rule
-  const reviewQueue = records.filter(r => recordRequiresHumanReview(r));
+
+  // Separate "Por decidir" (default) from "Sin contenido" using single shared review helpers
+  const allReviewQueue = records.filter(r => recordRequiresHumanReview(r));
+  const porDecidirQueue = allReviewQueue.filter(r => requiresDecisionReview(r));
+  const sinContenidoQueue = allReviewQueue.filter(r => isSinContenidoReview(r));
+
+  const productoAmbiguoCount = porDecidirQueue.filter(
+    r => getMotivoRevision(r.analisis, r) === 'Producto ambiguo'
+  ).length;
+  const fueraCatalogoCount = porDecidirQueue.filter(
+    r => getMotivoRevision(r.analisis, r) === 'Fuera de catálogo'
+  ).length;
+  const bajaConfianzaCount = porDecidirQueue.filter(
+    r => getMotivoRevision(r.analisis, r) === 'Baja confianza'
+  ).length;
+
+  const [activeFilter, setActiveFilter] = useState<ReviewFilterKey>('POR_DECIDIR');
+
+  const reviewQueue = React.useMemo(() => {
+    if (activeFilter === 'POR_DECIDIR') {
+      return porDecidirQueue;
+    }
+    if (activeFilter === SIN_CONTENIDO_MOTIVO) {
+      return sinContenidoQueue;
+    }
+    return porDecidirQueue.filter(r => getMotivoRevision(r.analisis, r) === activeFilter);
+  }, [activeFilter, porDecidirQueue, sinContenidoQueue]);
 
   const [selectedRecordId, setSelectedRecordId] = useState<string | null>(
     reviewQueue.length > 0 ? reviewQueue[0].id : null
@@ -41,7 +74,7 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
   const [editedSummary, setEditedSummary] = useState<string>('');
   const [analystNotes, setAnalystNotes] = useState<string>('');
 
-  // Auto-select first item in queue when records arrive or queue updates
+  // Auto-select first item in active filtered queue when records or filter changes
   React.useEffect(() => {
     if (reviewQueue.length === 0) {
       if (selectedRecordId !== null) setSelectedRecordId(null);
@@ -50,7 +83,7 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
     if (!selectedRecordId || !reviewQueue.some(r => r.id === selectedRecordId)) {
       setSelectedRecordId(reviewQueue[0].id);
     }
-  }, [records, selectedRecordId]);
+  }, [reviewQueue, selectedRecordId]);
 
   // When selectedRecord changes, populate edit form
   React.useEffect(() => {
@@ -72,6 +105,7 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
         ...currentRecord.analisis,
         requiere_revision: false,
         requiere_revision_humana: 'NO',
+        motivo_revision_estandar: undefined,
         estado_revision: 'APROBADO',
         justificacion: `${currentRecord.analisis.justificacion} [Validado y aprobado por analista humano]`,
         revisado_por: 'Analista PQRS',
@@ -103,6 +137,7 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
         resumen_requerimiento: editedSummary,
         requiere_revision: false,
         requiere_revision_humana: 'NO',
+        motivo_revision_estandar: undefined,
         estado_revision: 'AJUSTADO',
         justificacion: `Ajuste manual: ${analystNotes || 'Reclasificación validada por analista humano.'}`,
         revisado_por: 'Analista PQRS',
@@ -122,6 +157,21 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
   const selectedCatObj = catalog.find(c => c.nombre === editedCategory);
   const availableSubcategories = selectedCatObj ? selectedCatObj.subcategorias : [];
 
+  const filterButtons: { key: ReviewFilterKey; label: string; count: number; separate?: boolean }[] = [
+    { key: 'POR_DECIDIR', label: 'Por decidir', count: porDecidirQueue.length },
+    { key: 'Producto ambiguo', label: 'Producto ambiguo', count: productoAmbiguoCount },
+    { key: 'Fuera de catálogo', label: 'Fuera de catálogo', count: fueraCatalogoCount },
+    { key: 'Baja confianza', label: 'Baja confianza', count: bajaConfianzaCount },
+    { key: SIN_CONTENIDO_MOTIVO, label: 'Sin contenido', count: sinContenidoQueue.length, separate: true }
+  ];
+
+  const getMotivoBadgeClass = (motivo: string) => {
+    if (motivo === SIN_CONTENIDO_MOTIVO) return 'bg-slate-200 text-slate-700';
+    if (motivo === 'Producto ambiguo') return 'bg-violet-100 text-violet-800';
+    if (motivo === 'Fuera de catálogo') return 'bg-amber-100 text-amber-800';
+    return 'bg-rose-100 text-rose-800';
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -129,24 +179,39 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
         <div>
           <h2 className="text-xl font-bold text-slate-900 tracking-tight">Bandeja de Revisión Humana</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Triaje de casos con baja confianza, discrepancias entre resumen y hechos, o clasificaciones atípicas
+            Por defecto muestra únicamente los casos que requieren decisión; los casos &ldquo;Sin contenido&rdquo; se gestionan aparte.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {records.length > 0 && (
-            <span className="px-3 py-1.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold">
-              {reviewQueue.length} casos pendientes de triaje
+            <span className="px-3 py-1.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 text-xs font-bold tabular-nums">
+              {porDecidirQueue.length} por decidir · {sinContenidoQueue.length} sin contenido
             </span>
           )}
           <span
             className="inline-flex"
-            title={records.length === 0 ? 'Primero carga un archivo' : reviewQueue.length === 0 ? 'No hay casos pendientes de revisión' : undefined}
+            title={records.length === 0 ? 'Primero carga un archivo' : sinContenidoQueue.length === 0 ? 'No hay casos sin contenido' : undefined}
           >
             <button
+              type="button"
+              onClick={() => exportSinContenidoExcel(records, 'PQRS_SIN_CONTENIDO.xlsx')}
+              disabled={records.length === 0 || sinContenidoQueue.length === 0}
+              className="px-3 py-1.5 bg-white hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed text-slate-800 border border-slate-300 rounded-lg text-xs font-semibold flex items-center shadow-xs"
+            >
+              <Download className="w-3.5 h-3.5 mr-1.5" />
+              Descargar sin contenido ({sinContenidoQueue.length})
+            </button>
+          </span>
+          <span
+            className="inline-flex"
+            title={records.length === 0 ? 'Primero carga un archivo' : allReviewQueue.length === 0 ? 'No hay casos pendientes de revisión' : undefined}
+          >
+            <button
+              type="button"
               onClick={() => exportEnrichedExcel(records, 'PQRS_EN_REVISION.xlsx', true)}
-              disabled={records.length === 0 || reviewQueue.length === 0}
-              title={records.length === 0 ? 'Primero carga un archivo' : reviewQueue.length === 0 ? 'No hay casos pendientes de revisión' : undefined}
+              disabled={records.length === 0 || allReviewQueue.length === 0}
+              title={records.length === 0 ? 'Primero carga un archivo' : allReviewQueue.length === 0 ? 'No hay casos pendientes de revisión' : undefined}
               className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-semibold flex items-center shadow-sm"
             >
               <Download className="w-3.5 h-3.5 mr-1.5" />
@@ -155,6 +220,55 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
           </span>
         </div>
       </div>
+
+      {/* Filtros por Motivo de revisión */}
+      {records.length > 0 && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-3 shadow-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {filterButtons
+              .filter(b => !b.separate)
+              .map(btn => {
+                const active = activeFilter === btn.key;
+                return (
+                  <button
+                    key={btn.key}
+                    type="button"
+                    onClick={() => setActiveFilter(btn.key)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors tabular-nums ${
+                      active
+                        ? 'bg-[#0B1330] text-white shadow-xs'
+                        : 'bg-slate-100 hover:bg-slate-200/80 text-slate-700'
+                    }`}
+                  >
+                    {btn.label} ({btn.count})
+                  </button>
+                );
+              })}
+          </div>
+
+          <div className="flex items-center gap-2 border-t sm:border-t-0 sm:border-l border-slate-200 pt-2 sm:pt-0 sm:pl-3">
+            {filterButtons
+              .filter(b => b.separate)
+              .map(btn => {
+                const active = activeFilter === btn.key;
+                return (
+                  <button
+                    key={btn.key}
+                    type="button"
+                    onClick={() => setActiveFilter(btn.key)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors tabular-nums ${
+                      active
+                        ? 'bg-slate-800 text-white shadow-xs'
+                        : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-300'
+                    }`}
+                  >
+                    {btn.label} — revisar adjunto/CRM ({btn.count})
+                  </button>
+                );
+              })}
+          </div>
+        </div>
+      )}
 
       {records.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200 px-6 py-16 text-center">
@@ -168,9 +282,17 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
       ) : reviewQueue.length === 0 ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center text-slate-500">
           <CheckCircle2 className="w-12 h-12 mx-auto text-emerald-500 mb-3" />
-          <h3 className="text-lg font-bold text-slate-900">¡Bandeja al día!</h3>
+          <h3 className="text-lg font-bold text-slate-900">
+            {activeFilter === 'POR_DECIDIR'
+              ? '¡Sin casos por decidir!'
+              : activeFilter === SIN_CONTENIDO_MOTIVO
+                ? 'Sin expedientes sin contenido'
+                : `Sin casos con motivo "${activeFilter}"`}
+          </h3>
           <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
-            No hay radicaciones pendientes de revisión humana. Todos los expedientes analizados cumplen con los umbrales de alta confianza y consistencia.
+            {activeFilter === 'POR_DECIDIR' && sinContenidoQueue.length > 0
+              ? `No hay casos con decisión pendiente. Hay ${sinContenidoQueue.length} expedientes en la vista aparte "Sin contenido" para revisar adjunto o CRM.`
+              : 'Todos los expedientes en esta vista están al día.'}
           </p>
         </div>
       ) : (
@@ -178,13 +300,16 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
           {/* Left Column: Queue List */}
           <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3">
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
-              Expedientes en Cola ({reviewQueue.length})
+              {activeFilter === SIN_CONTENIDO_MOTIVO
+                ? `Sin contenido — revisar adjunto/CRM (${reviewQueue.length})`
+                : `Expedientes en Cola (${reviewQueue.length})`}
             </h3>
 
             <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1">
               {reviewQueue.map(item => {
                 const isSelected = item.id === selectedRecordId;
                 const a = item.analisis;
+                const motivoStd = getMotivoRevision(a, item);
 
                 return (
                   <div
@@ -210,9 +335,9 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
                     </div>
 
                     <div className="mt-2 flex flex-wrap gap-1">
-                      {a?.posible_inconsistencia && (
-                        <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-semibold">
-                          Inconsistencia
+                      {motivoStd && (
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${getMotivoBadgeClass(motivoStd)}`}>
+                          {motivoStd}
                         </span>
                       )}
                       {a?.categoria && (
@@ -232,7 +357,7 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
             {currentRecord && currentRecord.analisis ? (
               <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-5">
                 {/* Header of active inspection */}
-                <div className="flex items-center justify-between pb-4 border-b border-slate-100">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-100">
                   <div>
                     <span className="text-xs font-bold text-blue-600 uppercase tracking-wider">
                       Inspección de Expediente
@@ -241,7 +366,15 @@ export const RevisionHumanaView: React.FC<RevisionHumanaViewProps> = ({ records,
                       {currentRecord.numero_expediente}
                     </h3>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {(() => {
+                      const motivoStd = getMotivoRevision(currentRecord.analisis, currentRecord);
+                      return motivoStd ? (
+                        <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${getMotivoBadgeClass(motivoStd)}`}>
+                          Motivo: {motivoStd}
+                        </span>
+                      ) : null;
+                    })()}
                     {currentRecord.analisis.posible_inconsistencia && (
                       <span className="px-2.5 py-1 rounded-full bg-rose-100 text-rose-800 text-xs font-bold flex items-center">
                         <ShieldAlert className="w-3.5 h-3.5 mr-1" />

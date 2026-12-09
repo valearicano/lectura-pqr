@@ -252,9 +252,10 @@ runTest('14. Preservación de CDT/PAGOS + archivo Excel único unificado (10 col
   assert.strictEqual(enriched[1].analisis?.subcategoria, 'APLICACIÓN DE PAGO');
   assert.strictEqual(enriched[2].analisis?.categoria_principal, 'OTRAS');
 
-  // Verify exact 10 canonical columns (no MOTIVO EN OTRAS extra column)
-  assert.strictEqual(CANONICAL_ANALYSIS_COLUMNS.length, 10);
+  // Verify exact 11 canonical columns (including Motivo de revisión, no MOTIVO EN OTRAS extra column)
+  assert.strictEqual(CANONICAL_ANALYSIS_COLUMNS.length, 11);
   assert.strictEqual(CANONICAL_ANALYSIS_COLUMNS[CANONICAL_ANALYSIS_COLUMNS.length - 1], 'Tipo de caso');
+  assert.ok((CANONICAL_ANALYSIS_COLUMNS as readonly string[]).includes('Motivo de revisión'));
   assert.ok(!(CANONICAL_ANALYSIS_COLUMNS as readonly string[]).includes('MOTIVO EN OTRAS'));
 
   const unifiedRows = enriched.map(item => buildExportRow(item));
