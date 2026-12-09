@@ -12,15 +12,23 @@ import {
   XCircle,
   FileText,
   Eye,
-  RotateCcw
+  RotateCcw,
+  Mail,
+  Paperclip
 } from 'lucide-react';
 import {
+  ATTACHMENT_ROLE_LABELS,
+  ATTACHMENT_STATUS_LABELS,
   DOCUMENT_STATUS_LABELS,
   DocumentRecord,
+  EmailAttachmentRecord,
   ManualCorrectionEntry
 } from '../../services/documentTypes';
 import { loadPdfJs } from '../../services/documentParser';
-import { buildStructuredDescription } from '../../services/structuredDescriptionBuilder';
+import {
+  buildIntegratedEmailDescription,
+  buildStructuredDescription
+} from '../../services/structuredDescriptionBuilder';
 
 interface DocumentReviewPanelProps {
   document: DocumentRecord;
@@ -43,6 +51,8 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
   onReject,
   onReprocess
 }) => {
+  // 'primary' shows the uploaded file (or email body); any other string is an EmailAttachmentRecord.id
+  const [activeSourceId, setActiveSourceId] = useState<string>('primary');
   const [viewerTab, setViewerTab] = useState<'document' | 'rawText'>('document');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [totalViewerPages, setTotalViewerPages] = useState<number>(Math.max(1, doc.pageCount || 1));
@@ -59,6 +69,17 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
   const [pretensiones, setPretensiones] = useState(doc.fields.pretensiones);
   const [structuredDescription, setStructuredDescription] = useState(doc.structuredDescription);
 
+  const activeAttachment: EmailAttachmentRecord | null =
+    activeSourceId !== 'primary'
+      ? doc.attachments?.find(a => a.id === activeSourceId) || null
+      : null;
+
+  const activeFileType = activeAttachment ? activeAttachment.fileType : doc.fileType;
+  const activeOriginalFile = activeAttachment ? activeAttachment.originalFile : doc.originalFile;
+  const activePreviewUrl = activeAttachment ? activeAttachment.previewUrl : doc.previewUrl;
+  const activePages = activeAttachment ? activeAttachment.pages : doc.pages;
+  const activeRawText = activeAttachment ? activeAttachment.rawText : doc.rawText;
+
   // Sync local form state when doc changes (e.g., after reprocessing)
   useEffect(() => {
     setNumeroExpediente(doc.fields.numeroExpediente);
@@ -68,20 +89,32 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
     setPeticion(doc.fields.peticion);
     setPretensiones(doc.fields.pretensiones);
     setStructuredDescription(doc.structuredDescription);
+    setActiveSourceId('primary');
     setCurrentPage(1);
-    setTotalViewerPages(Math.max(1, doc.pageCount || 1));
+    setTotalViewerPages(Math.max(1, doc.pages.length || doc.pageCount || 1));
   }, [doc.id, doc.updatedAt]);
 
-  // Render PDF page into canvas when viewing PDF
+  // Reset pagination when switching between email body and individual attachments
+  useEffect(() => {
+    setCurrentPage(1);
+    setViewerError(null);
+    if (activeAttachment) {
+      setTotalViewerPages(Math.max(1, activeAttachment.pageCount || activeAttachment.pages.length || 1));
+    } else {
+      setTotalViewerPages(Math.max(1, doc.pages.length || 1));
+    }
+  }, [activeSourceId, activeAttachment?.id]);
+
+  // Render PDF page into canvas when viewing either a primary PDF or an attached PDF
   useEffect(() => {
     let cancelled = false;
 
     async function renderPdfPage() {
-      if (viewerTab !== 'document' || doc.fileType !== 'pdf' || !doc.originalFile) return;
+      if (viewerTab !== 'document' || activeFileType !== 'pdf' || !activeOriginalFile) return;
       try {
         setViewerError(null);
         const pdfjs = await loadPdfJs();
-        const buffer = await doc.originalFile.arrayBuffer();
+        const buffer = await activeOriginalFile.arrayBuffer();
         if (cancelled) return;
 
         const pdf = await pdfjs.getDocument({ data: new Uint8Array(buffer) }).promise;
@@ -112,7 +145,7 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [viewerTab, doc.id, doc.fileType, doc.originalFile, currentPage, zoom]);
+  }, [viewerTab, activeSourceId, activeFileType, activeOriginalFile, currentPage, zoom]);
 
   const buildUpdatedRecord = (targetStatus?: DocumentRecord['status']): DocumentRecord => {
     const now = new Date().toISOString();
@@ -154,7 +187,15 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
 
     const nextDescription =
       structuredDescription.trim() ||
-      buildStructuredDescription(updatedFields, doc.evidences);
+      (doc.emailMetadata
+        ? buildIntegratedEmailDescription(
+            doc.emailMetadata,
+            updatedFields,
+            updatedFields,
+            doc.attachments || [],
+            doc.evidences
+          )
+        : buildStructuredDescription(updatedFields, doc.evidences));
 
     const remainingAlerts =
       targetStatus === 'APROBADO'
@@ -192,10 +233,25 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
       peticion: peticion.trim(),
       pretensiones: pretensiones.trim()
     };
-    setStructuredDescription(buildStructuredDescription(tempFields, doc.evidences));
+    if (doc.emailMetadata) {
+      setStructuredDescription(
+        buildIntegratedEmailDescription(
+          doc.emailMetadata,
+          tempFields,
+          tempFields,
+          doc.attachments || [],
+          doc.evidences
+        )
+      );
+    } else {
+      setStructuredDescription(buildStructuredDescription(tempFields, doc.evidences));
+    }
   };
 
-  const activePageText = doc.pages.find(p => p.pageNumber === currentPage) || doc.pages[0];
+  const activePageText =
+    activePages.find(p => p.pageNumber === currentPage) || activePages[0];
+
+  const hasAttachments = Boolean(doc.attachments && doc.attachments.length > 0);
 
   return (
     <div
@@ -204,7 +260,7 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
       aria-labelledby="doc-review-title"
       className="fixed inset-0 z-50 bg-[#0B1330]/60 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5"
     >
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-[1360px] h-[92vh] flex flex-col overflow-hidden">
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-[1380px] h-[92vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4 bg-[#F5F7FC]/70">
           <div className="min-w-0">
@@ -220,6 +276,14 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
               <span className="text-xs text-slate-600 tabular-nums">
                 Calidad: <strong className="text-[#0B1330]">{doc.extractionQuality}</strong>
               </span>
+              {hasAttachments && (
+                <>
+                  <span className="text-xs text-slate-500">·</span>
+                  <span className="text-xs font-medium text-slate-700 tabular-nums">
+                    {doc.attachments!.length} {doc.attachments!.length === 1 ? 'adjunto' : 'adjuntos'}
+                  </span>
+                </>
+              )}
               {doc.geminiTrace.used && (
                 <>
                   <span className="text-xs text-slate-500">·</span>
@@ -230,7 +294,7 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
               )}
             </div>
             <p className="text-xs text-slate-500 mt-0.5">
-              Revisa el documento original, ajusta cualquier campo extraído si es necesario y aprueba antes de enviar al clasificador de IRIS.
+              Verifica el documento o correo original junto con cada adjunto y aprueba la descripción estructurada antes de clasificar en IRIS.
             </p>
           </div>
           <button
@@ -245,8 +309,45 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
 
         {/* Main 2-Column Split */}
         <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 overflow-hidden">
-          {/* LEFT COLUMN: Original Viewer & Extracted Text */}
+          {/* LEFT COLUMN: Original Email / PDF / Image / DOCX Viewer & Attachment Switcher */}
           <div className="lg:col-span-5 flex flex-col min-h-0 bg-slate-50">
+            {/* Source Selector Bar (when viewing email + attachments) */}
+            {doc.fileType === 'email' && (
+              <div className="px-3 py-2 border-b border-slate-200 bg-white flex items-center gap-1.5 overflow-x-auto [scrollbar-width:thin]">
+                <button
+                  type="button"
+                  onClick={() => setActiveSourceId('primary')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                    activeSourceId === 'primary'
+                      ? 'bg-[#2F6BFF] text-white border-[#2F6BFF]'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <Mail className="w-3.5 h-3.5" aria-hidden="true" />
+                  Correo original
+                </button>
+                {(doc.attachments || []).map(att => (
+                  <button
+                    key={att.id}
+                    type="button"
+                    onClick={() => setActiveSourceId(att.id)}
+                    title={`${att.fileName} (${att.format})`}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 max-w-[200px] ${
+                      activeSourceId === att.id
+                        ? 'bg-[#2F6BFF] text-white border-[#2F6BFF]'
+                        : att.status === 'ERROR_DE_LECTURA' || att.status === 'NO_COMPATIBLE'
+                        ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Paperclip className="w-3 h-3 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{att.fileName}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Viewer Controls Toolbar */}
             <div className="px-4 py-2.5 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
                 <button
@@ -257,7 +358,7 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
                   }`}
                 >
                   <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                  Documento original
+                  {activeAttachment ? `Adjunto (${activeAttachment.format})` : 'Documento original'}
                 </button>
                 <button
                   type="button"
@@ -298,7 +399,7 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
                   </div>
                 )}
 
-                {viewerTab === 'document' && (
+                {viewerTab === 'document' && (activeFileType === 'pdf' || activeFileType === 'image') && (
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
@@ -321,10 +422,37 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
               </div>
             </div>
 
+            {/* Viewer Viewport */}
             <div className="flex-1 overflow-auto p-4">
               {viewerTab === 'document' ? (
-                doc.fileType === 'pdf' ? (
-                  doc.originalFile ? (
+                activeFileType === 'email' && doc.emailMetadata ? (
+                  <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3 text-xs">
+                    <div className="space-y-1.5 pb-3 border-b border-slate-200">
+                      <div>
+                        <span className="text-slate-500 font-medium">De:</span>{' '}
+                        <span className="text-[#0B1330] font-semibold">{doc.emailMetadata.sender}</span>
+                      </div>
+                      {doc.emailMetadata.recipients && (
+                        <div>
+                          <span className="text-slate-500 font-medium">Para:</span>{' '}
+                          <span className="text-slate-700">{doc.emailMetadata.recipients}</span>
+                        </div>
+                      )}
+                      <div>
+                        <span className="text-slate-500 font-medium">Fecha:</span>{' '}
+                        <span className="text-slate-700 tabular-nums">{doc.emailMetadata.date}</span>
+                      </div>
+                      <div>
+                        <span className="text-slate-500 font-medium">Asunto:</span>{' '}
+                        <span className="text-[#0B1330] font-semibold">{doc.emailMetadata.subject}</span>
+                      </div>
+                    </div>
+                    <pre className="whitespace-pre-wrap font-sans text-xs text-slate-800 leading-relaxed">
+                      {doc.emailMetadata.bodyText || 'El correo no contiene texto en el cuerpo.'}
+                    </pre>
+                  </div>
+                ) : activeFileType === 'pdf' ? (
+                  activeOriginalFile ? (
                     viewerError ? (
                       <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
                         {viewerError}
@@ -339,22 +467,43 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
                     )
                   ) : (
                     <div className="p-6 text-center text-xs text-slate-500">
-                      Vista previa PDF no disponible para este registro. Consulta la pestaña &ldquo;Texto extraído&rdquo;.
+                      Vista previa PDF no disponible. Consulta la pestaña &ldquo;Texto extraído&rdquo;.
                     </div>
                   )
-                ) : doc.previewUrl ? (
-                  <div className="flex justify-center">
-                    <img
-                      src={doc.previewUrl}
-                      alt={`Vista previa de ${doc.displayFileName}`}
-                      referrerPolicy="no-referrer"
-                      style={{ width: `${Math.round(zoom * 85)}%` }}
-                      className="max-w-none border border-slate-200 bg-white rounded shadow-sm"
-                    />
+                ) : activeFileType === 'image' ? (
+                  activePreviewUrl ? (
+                    <div className="flex justify-center">
+                      <img
+                        src={activePreviewUrl}
+                        alt={`Vista previa de ${activeAttachment ? activeAttachment.fileName : doc.displayFileName}`}
+                        referrerPolicy="no-referrer"
+                        style={{ width: `${Math.round(zoom * 85)}%` }}
+                        className="max-w-none border border-slate-200 bg-white rounded shadow-sm"
+                      />
+                    </div>
+                  ) : (
+                    <div className="p-6 text-center text-xs text-slate-500">
+                      Vista previa de imagen no disponible. Consulta la pestaña &ldquo;Texto extraído&rdquo;.
+                    </div>
+                  )
+                ) : activeFileType === 'docx' ? (
+                  <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-2">
+                    <div className="text-xs font-semibold text-[#0B1330] pb-2 border-b border-slate-100">
+                      Contenido de documento DOCX — Página {currentPage}
+                    </div>
+                    <pre className="whitespace-pre-wrap font-sans text-xs text-slate-800 leading-relaxed">
+                      {activePageText?.text || activeRawText || 'Documento DOCX sin texto extraíble.'}
+                    </pre>
                   </div>
                 ) : (
-                  <div className="p-6 text-center text-xs text-slate-500">
-                    Vista previa de imagen no disponible. Consulta la pestaña &ldquo;Texto extraído&rdquo;.
+                  <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                    <div className="font-semibold">
+                      Archivo adjunto no compatible para vista previa automática
+                    </div>
+                    <p>
+                      {activeAttachment?.readSummary ||
+                        'Este archivo requiere revisión externa por parte del analista.'}
+                    </p>
                   </div>
                 )
               ) : (
@@ -363,7 +512,15 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
                     <div className="text-xs text-slate-600 flex items-center justify-between bg-white border border-slate-200 rounded-lg px-3 py-2">
                       <span>
                         Página {activePageText.pageNumber} · Método:{' '}
-                        <strong>{activePageText.method === 'PDF_TEXT' ? 'Texto digital PDF' : 'OCR local'}</strong>
+                        <strong>
+                          {activePageText.method === 'PDF_TEXT'
+                            ? 'Texto digital PDF'
+                            : activePageText.method === 'DOCX_TEXT'
+                            ? 'Texto DOCX'
+                            : activePageText.method === 'EMAIL_TEXT'
+                            ? 'Cuerpo de correo'
+                            : 'OCR local'}
+                        </strong>
                       </span>
                       {typeof activePageText.ocrConfidence === 'number' && (
                         <span className="tabular-nums">
@@ -372,22 +529,44 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
                       )}
                     </div>
                   )}
+                  {activePageText?.pageError && (
+                    <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+                      Error en página {activePageText.pageNumber}: {activePageText.pageError}
+                    </div>
+                  )}
                   <pre className="whitespace-pre-wrap font-mono text-xs text-slate-800 bg-white border border-slate-200 rounded-lg p-4 leading-relaxed">
-                    {activePageText?.text || doc.rawText || 'No se extrajo texto legible de este documento.'}
+                    {activePageText?.text || activeRawText || 'No se extrajo texto legible de este elemento.'}
                   </pre>
                 </div>
               )}
             </div>
           </div>
 
-          {/* RIGHT COLUMN: Editable Extracted Information, Evidences & Traceability */}
+          {/* RIGHT COLUMN: Attachments Summary, Editable Fields, Evidences & Traceability */}
           <div className="lg:col-span-7 overflow-y-auto p-6 space-y-5 bg-white">
+            {/* Conflicting Expedientes High-Priority Warning */}
+            {doc.hasConflictingExpedientes && (
+              <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1">
+                <div className="font-semibold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+                  Expedientes distintos detectados — Contenido NO mezclado
+                </div>
+                <p className="text-red-800">
+                  Se identificaron múltiples números de expediente entre el correo y sus adjuntos:{' '}
+                  {(doc.detectedExpedientesList || [])
+                    .map(x => `${x.expediente} (${x.sourceFile})`)
+                    .join(', ')}
+                  . Revisa cada adjunto individualmente antes de aprobar.
+                </p>
+              </div>
+            )}
+
             {/* Alerts / Errors */}
             {(doc.alerts.length > 0 || doc.errorMessage) && (
               <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
                 <div className="font-semibold flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
-                  Alertas detectadas durante la extracción
+                  Alertas detectadas durante la lectura
                 </div>
                 <ul className="list-disc pl-5 space-y-0.5 text-amber-800">
                   {doc.errorMessage && <li>{doc.errorMessage}</li>}
@@ -395,6 +574,89 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
                     <li key={i}>{al}</li>
                   ))}
                 </ul>
+              </div>
+            )}
+
+            {/* Section 1: Attachments Table (for emails with attachments) */}
+            {hasAttachments && (
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-4 py-2.5 bg-[#F5F7FC] border-b border-slate-200 flex items-center justify-between">
+                  <h3 className="text-xs font-semibold text-[#0B1330]">
+                    Adjuntos identificados en el correo ({doc.attachments!.length})
+                  </h3>
+                  <span className="text-[11px] text-slate-500">
+                    Haz clic en &ldquo;Ver&rdquo; para inspeccionar cada adjunto
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 text-[11px] font-semibold text-slate-600 bg-slate-50/70">
+                        <th className="py-2 px-3">Archivo</th>
+                        <th className="py-2 px-3">Formato</th>
+                        <th className="py-2 px-3 text-right">Tamaño</th>
+                        <th className="py-2 px-3">Estado</th>
+                        <th className="py-2 px-3">Resultado de lectura</th>
+                        <th className="py-2 px-3 text-right">Visor</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {doc.attachments!.map(att => (
+                        <tr
+                          key={att.id}
+                          className={
+                            activeSourceId === att.id
+                              ? 'bg-[#2F6BFF]/5'
+                              : 'hover:bg-slate-50/70'
+                          }
+                        >
+                          <td className="py-2 px-3 font-medium text-[#0B1330] max-w-[160px] truncate" title={att.fileName}>
+                            {att.fileName}
+                          </td>
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-700">
+                            {att.format}
+                          </td>
+                          <td className="py-2 px-3 text-right tabular-nums text-slate-600 whitespace-nowrap">
+                            {Math.max(1, Math.round(att.size / 1024))} KB
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span
+                              className={`font-medium ${
+                                att.status === 'PROCESADO_CORRECTAMENTE'
+                                  ? 'text-emerald-700'
+                                  : att.status === 'ERROR_DE_LECTURA'
+                                  ? 'text-red-700'
+                                  : 'text-amber-700'
+                              }`}
+                            >
+                              {ATTACHMENT_STATUS_LABELS[att.status]}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-slate-600">
+                            <div>{att.readSummary}</div>
+                            {att.excludedDueToConflict && (
+                              <div className="text-[11px] text-red-700 font-medium">
+                                Excluido por expediente distinto ({att.detectedExpediente})
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveSourceId(att.id);
+                                setViewerTab('document');
+                              }}
+                              className="text-xs font-medium text-[#2F6BFF] hover:underline"
+                            >
+                              Ver
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
 
@@ -414,7 +676,7 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
                 <span className="text-[11px] text-slate-500 mt-1 block">
                   Fuente:{' '}
                   {doc.fields.expedienteFuente === 'DOCUMENTO'
-                    ? 'Contenido del documento'
+                    ? 'Contenido del documento/correo'
                     : doc.fields.expedienteFuente === 'NOMBRE_ARCHIVO'
                     ? 'Nombre del archivo'
                     : doc.fields.expedienteFuente === 'MANUAL'
@@ -492,7 +754,7 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
                 <label className="text-xs font-semibold text-[#0B1330]">
-                  Descripción estructurada completa (entrada al clasificador IRIS)
+                  Descripción estructurada integrada (entrada al clasificador IRIS)
                 </label>
                 <button
                   type="button"
@@ -504,14 +766,14 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
                 </button>
               </div>
               <textarea
-                rows={6}
+                rows={7}
                 value={structuredDescription}
                 onChange={(e) => setStructuredDescription(e.target.value)}
                 className="w-full px-3 py-2.5 text-xs border border-slate-300 rounded-lg bg-[#F5F7FC]/50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#2F6BFF]/30 focus:border-[#2F6BFF] leading-relaxed"
               />
             </div>
 
-            {/* Extracted Factual Anchors (Dates, Values, Card last 4, CUS, References, Entities) */}
+            {/* Extracted Factual Anchors */}
             <div className="border-t border-slate-200 pt-4 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
               <div>
                 <h3 className="font-semibold text-[#0B1330] mb-1.5">Fechas y valores encontrados</h3>
@@ -519,20 +781,20 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
                   <p className="text-slate-500">Sin fechas ni valores identificados.</p>
                 ) : (
                   <ul className="space-y-1 text-slate-700">
-                    {doc.fields.fechas.slice(0, 5).map((d, i) => (
+                    {doc.fields.fechas.slice(0, 6).map((d, i) => (
                       <li key={`d-${i}`}>
                         <span className="font-mono font-semibold">{d.value}</span>{' '}
                         <span className="text-slate-500">
-                          (Pág. {d.page}{d.isAnnex ? ' · Anexo' : ''})
+                          ({d.sourceFile ? `${d.sourceFile}, ` : ''}Pág. {d.page}{d.isAnnex ? ' · Anexo' : ''})
                         </span>
                         {d.context ? ` — ${d.context}` : ''}
                       </li>
                     ))}
-                    {doc.fields.valores.slice(0, 5).map((v, i) => (
+                    {doc.fields.valores.slice(0, 6).map((v, i) => (
                       <li key={`v-${i}`}>
                         <span className="font-mono font-semibold">{v.value}</span>{' '}
                         <span className="text-slate-500">
-                          (Pág. {v.page}{v.isAnnex ? ' · Anexo' : ''})
+                          ({v.sourceFile ? `${v.sourceFile}, ` : ''}Pág. {v.page}{v.isAnnex ? ' · Anexo' : ''})
                         </span>
                         {v.context ? ` — ${v.context}` : ''}
                       </li>
@@ -575,16 +837,19 @@ export const DocumentReviewPanel: React.FC<DocumentReviewPanelProps> = ({
             {/* Evidences & Traceability */}
             <div className="border-t border-slate-200 pt-4 space-y-3 text-xs">
               <div>
-                <h3 className="font-semibold text-[#0B1330] mb-1.5">Evidencias que respaldan los campos</h3>
+                <h3 className="font-semibold text-[#0B1330] mb-1.5">
+                  Relación entre documentos y evidencias
+                </h3>
                 {doc.evidences.length === 0 ? (
                   <p className="text-slate-500">Sin evidencias registradas.</p>
                 ) : (
                   <ul className="space-y-1 text-slate-700">
-                    {doc.evidences.slice(0, 6).map((ev, i) => (
+                    {doc.evidences.slice(0, 8).map((ev, i) => (
                       <li key={i}>
                         <strong className="text-[#0B1330]">{ev.field}</strong>{' '}
                         <span className="text-slate-500">
-                          (Página {ev.page}{ev.section ? `, ${ev.section}` : ''}):
+                          ({ev.sourceFile ? `${ev.sourceFile} · ` : ''}Página {ev.page}
+                          {ev.section ? `, ${ev.section}` : ''}):
                         </span>{' '}
                         &ldquo;{ev.excerpt}&rdquo;
                       </li>

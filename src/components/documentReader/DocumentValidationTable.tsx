@@ -86,6 +86,16 @@ function getMethodShortLabel(doc: DocumentRecord): string {
       return `PDF + OCR (${doc.pageCount || 1} pág.)`;
     case 'OCR_IMAGEN':
       return `OCR imagen (${doc.ocrAverageConfidence ?? 0}%)`;
+    case 'DOCX_TEXTO':
+      return `DOCX (${doc.pageCount || 1} pág.)`;
+    case 'CORREO_EML':
+      return 'Correo EML';
+    case 'CORREO_MSG':
+      return 'Correo MSG';
+    case 'CORREO_CON_ADJUNTOS': {
+      const attCount = doc.attachments?.length || 0;
+      return `Correo + ${attCount} ${attCount === 1 ? 'adjunto' : 'adjuntos'}`;
+    }
     case 'FALLIDO':
       return 'Error de lectura';
   }
@@ -284,7 +294,13 @@ export const DocumentValidationTable: React.FC<DocumentValidationTableProps> = (
                         {doc.displayFileName}
                       </div>
                       <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                        {doc.fileType.toUpperCase()} · {Math.max(1, Math.round(doc.fileSize / 1024))} KB
+                        {doc.fileType === 'email'
+                          ? doc.emailMetadata?.format || 'CORREO'
+                          : doc.fileType.toUpperCase()}{' '}
+                        · {Math.max(1, Math.round(doc.fileSize / 1024))} KB
+                        {doc.attachments && doc.attachments.length > 0
+                          ? ` · ${doc.attachments.length} adj.`
+                          : ''}
                         {doc.geminiTrace.used ? ' · Respaldo IA' : ''}
                       </div>
                     </td>

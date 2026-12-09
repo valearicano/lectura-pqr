@@ -14,8 +14,11 @@ import {
   consolidateBatchClassifications,
   cumpleReglaBReversionCartera,
   esTarjetaCredito,
+  extractCoreEvidence,
   hasExplicitClassificationRule,
-  normalizeCategoryName
+  normalizeCategoryName,
+  normalizeProductName,
+  preprocessCrmDescription
 } from '../src/services/classifierEngine';
 import { createEmptyBatchTelemetry } from '../src/services/qualityMetricsService';
 
@@ -24,7 +27,7 @@ const GEMINI_EMBEDDING_MODEL = 'gemini-embedding-2';
 const GEMINI_TIMEOUT_MS = 60000;
 const GEMINI_MAX_RETRIES = 2;
 const SECOND_PASS_BATCH_SIZE = 8;
-const CACHE_SCHEMA_VERSION = 'v13-bdb-control-otras-clarificacion';
+const CACHE_SCHEMA_VERSION = 'v14-bdb-protocolo-lectura-obligatoria';
 
 let aiInstance: GoogleGenAI | null = null;
 
@@ -268,27 +271,48 @@ async function runSecondValidationForOtras(
   for (let start = 0; start < candidates.length; start += effectiveChunkSize) {
     const chunk = candidates.slice(start, start + effectiveChunkSize);
 
-    const formattedOtrasCases = chunk.map(item => ({
-      expediente: String(item.rec.numero_expediente),
-      DESC_DETALLADA: String(item.rec.descripcion_original || ''),
-      SUBMOTIVO_CONTEXTO: String(item.rec.submotivo_original || item.rec.resumen_original || 'No provisto'),
-      NOMBRE_PRODUCTO_CONTEXTO: String(item.rec.producto_original || 'No provisto'),
-      ANALISIS_INICIAL_REUTILIZADO: {
-        categoria_inicial: item.initialAnalysis.categoria_principal || item.initialAnalysis.categoria,
-        subcategoria_inicial: item.initialAnalysis.subcategoria,
-        producto_detectado: item.initialAnalysis.producto_detectado || 'NO ESPECIFICADO',
-        problema_principal: item.initialAnalysis.problema_principal || '',
-        solicitud_cliente: item.initialAnalysis.solicitud_cliente || '',
-        evidencia_textual: item.initialAnalysis.evidencia_textual || '',
-        confianza: item.initialAnalysis.confianza
-      }
-    }));
+    const formattedOtrasCases = chunk.map(item => {
+      const prep = preprocessCrmDescription(item.rec.descripcion_original || '');
+      return {
+        expediente: String(item.rec.numero_expediente),
+        DESC_DETALLADA: prep.cleanedText || String(item.rec.descripcion_original || ''),
+        ...(prep.checkedProduct ? { PRODUCTO_MARCADO_PLANTILLA: prep.checkedProduct } : {}),
+        SUBMOTIVO_CONTEXTO: String(item.rec.submotivo_original || item.rec.resumen_original || 'No provisto'),
+        NOMBRE_PRODUCTO_CONTEXTO: normalizeProductName(
+          prep.checkedProduct || item.rec.producto_original || 'No provisto'
+        ),
+        ANALISIS_INICIAL_REUTILIZADO: {
+          categoria_inicial: item.initialAnalysis.categoria_principal || item.initialAnalysis.categoria,
+          subcategoria_inicial: item.initialAnalysis.subcategoria,
+          producto_detectado: normalizeProductName(
+            item.initialAnalysis.producto_detectado || 'NO ESPECIFICADO'
+          ),
+          problema_principal: item.initialAnalysis.problema_principal || '',
+          solicitud_cliente: item.initialAnalysis.solicitud_cliente || '',
+          evidencia_textual: item.initialAnalysis.evidencia_textual || '',
+          confianza: item.initialAnalysis.confianza
+        }
+      };
+    });
 
     const secondPassPrompt = `
 # SEGUNDA VALIDACIÓN SEMÁNTICA SELECTIVA EXCLUSIVA PARA CASOS "OTRAS" – IRIS (BANCO DE BOGOTÁ)
 
 Eres un analista senior experto en PQRS bancarias. Recibes ÚNICAMENTE expedientes que en la primera etapa quedaron clasificados en "OTRAS".
 Tu objetivo es determinar con rigor semántico —comprendiendo el contexto y la intención real del cliente, NO buscando palabras literales— si cada expediente realmente corresponde a una categoría y subcategoría válida del catálogo vigente o si debe permanecer en "OTRAS".
+
+### PROTOCOLO DE LECTURA OBLIGATORIA (EJECUTAR EN ORDEN)
+1. LIMPIEZA DE RUIDO CRM: ignora encabezados ("Producto asociado a la radicación", "Nombre perfil social", "Seguidores", "Impacto", "Datos de contacto"), correos, teléfonos, direcciones, UUIDs y firmas de asesores (ej. //aflor19). Si el texto útil es vacío, dice "Descripción" o tiene < 20 caracteres útiles -> REVISIÓN HUMANA > INFORMACIÓN INSUFICIENTE (confianza < 50).
+2. PLANTILLAS CON CASILLAS: en listas con paréntesis/corchetes (ej. "Tarjeta de Crédito ( X) Cta. Ahorros ( )"), lee ÚNICAMENTE la opción marcada con "X"/"x". PROHIBIDO asignar producto o categoría por una casilla vacía "( )" o marcada en "NO (X)".
+3. SIN SUBCADENAS NI PALABRAS AISLADAS:
+   - Palabras completas y contexto ("autorizado", "autorización", "automático" NUNCA significan "CRÉDITO DE VEHÍCULO").
+   - FRAUDES solo si el cliente afirma sufrir una operación/débito/producto NO autorizado o suplantado; NO es fraude si "desconoce" se refiere a mora, cobro administrativo o respuesta previa, ni si pide desbloqueo tras confirmar que SÍ reconoció la operación.
+   - Si "migración" o "integración" es solo antecedente histórico y el cliente pide extractos, certificados o pagos, clasifica por la solicitud concreta (ej. INFORMACIÓN Y DOCUMENTOS), NO por CONDICIONES DESPUÉS DE MIGRACIÓN.
+   - Inconformidad con respuesta anterior ("no está de acuerdo", "radicado anterior", "expediente SAC") o queja contra asesor: clasifica por el motivo de fondo (si aparece entre paréntesis o contexto) o en SERVICIO / ATENCIÓN; NUNCA en OTRAS ni en CANALES DIGITALES.
+4. EVIDENCIA Y NORMALIZACIÓN DE PRODUCTO:
+   - evidencia_textual: 1 a 2 oraciones textuales del núcleo de la solicitud (qué pasó + qué pide), SIN encabezados ni ruido CRM.
+   - producto_detectado: normaliza siempre al nombre único del catálogo ("CRÉDITO / CARTERA" en singular, "TARJETA DE CRÉDITO" para "TC", "CUENTA DE AHORROS" para "CTA AHORROS").
+5. CONFIANZA: conserva BAJO (< 55) y revisión humana si hay conflicto entre categorías, solo adjunto/derecho de petición sin explicar el fondo o si se conserva en OTRAS.
 
 ### REGLAS OBLIGATORIAS ANTES DE CONSERVAR "OTRAS"
 Comprueba sistemáticamente para cada expediente:
@@ -324,13 +348,13 @@ DEBE conservarse "OTRAS" (decision: "CONSERVAR_OTRAS") cuando:
 ${activeCatalogSummary}
 
 ### TRAZABILIDAD OBLIGATORIA
-- Si decision = "RECUPERAR": entrega categoria_principal y subcategoria exactas del catálogo vigente, evidencia_textual fiel tomada de DESC_DETALLADA, producto_detectado, problema_principal, solicitud_cliente, resumen_requerimiento (máx. 20 palabras) y resultado_validacion explicando por qué se recuperó.
+- Si decision = "RECUPERAR": entrega categoria_principal y subcategoria exactas del catálogo vigente, evidencia_textual fiel tomada del núcleo de DESC_DETALLADA (1-2 oraciones sin ruido CRM), producto_detectado normalizado, problema_principal, solicitud_cliente, resumen_requerimiento (máx. 20 palabras) y resultado_validacion explicando por qué se recuperó.
 - Si decision = "CONSERVAR_OTRAS": conserva categoria_principal = "OTRAS" y subcategoria = "CASOS ATÍPICOS", e indica de forma concreta (NUNCA genérica):
   * motivo_permanencia_otras: razón específica por la que permanece en OTRAS.
-  * producto_detectado: producto identificable o "NO ESPECIFICADO".
+  * producto_detectado: producto identificable normalizado o "NO ESPECIFICADO".
   * problema_principal: problema central identificado en la descripción.
   * solicitud_cliente: qué solicita o espera el cliente.
-  * evidencia_textual: fragmento textual tomado de DESC_DETALLADA.
+  * evidencia_textual: 1-2 oraciones textuales del núcleo de DESC_DETALLADA (sin ruido CRM).
   * resultado_validacion: conclusión concreta de esta segunda validación.
   * motivo_revision_humana: justificación concreta por la que un analista humano debe revisarlo.
 
@@ -437,21 +461,29 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
           tcCarteraAllowed &&
           reversionAllowed;
 
+        const coreEvidence = extractCoreEvidence(item.rec.descripcion_original);
+        const rawAiEv = String(aiData?.evidencia_textual || '').trim();
+        const aiEvHasNoise =
+          /producto\s+asociado\s+a\s+la\s+radicaci[oó]n|nombre\s+perfil\s+social|datos\s+de\s+contacto|\b[0-9a-f]{8}-[0-9a-f]{4}-|\/\/[a-z0-9._-]{3,}/i.test(
+            rawAiEv
+          );
         const evidenciaFinal =
-          String(aiData?.evidencia_textual || '').trim() ||
+          (rawAiEv && !aiEvHasNoise ? rawAiEv : '') ||
+          coreEvidence ||
           initial.evidencia_textual ||
-          item.rec.descripcion_original.slice(0, 120);
+          '';
 
-        const productoFinal =
+        const productoFinal = normalizeProductName(
           String(aiData?.producto_detectado || '').trim() ||
-          initial.producto_detectado ||
-          item.rec.producto_original ||
-          'NO ESPECIFICADO';
+            initial.producto_detectado ||
+            item.rec.producto_original ||
+            'NO ESPECIFICADO'
+        );
 
         const problemaFinal =
           String(aiData?.problema_principal || '').trim() ||
           initial.problema_principal ||
-          item.rec.descripcion_original.slice(0, 100);
+          coreEvidence.slice(0, 100);
 
         const solicitudFinal =
           String(aiData?.solicitud_cliente || '').trim() ||
@@ -461,7 +493,7 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
         const resumenFinal =
           String(aiData?.resumen_requerimiento || '').trim() ||
           initial.resumen_requerimiento ||
-          `${catalogCheck.categoria}: ${item.rec.descripcion_original.slice(0, 90)}`;
+          `${catalogCheck.categoria}: ${coreEvidence.slice(0, 90)}`;
 
         if (canRecover) {
           const conf =
@@ -557,6 +589,8 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
             que_solicita_exactamente: solicitudFinal,
             evidencia_textual: evidenciaFinal,
             evidencia_clasificacion: evidenciaFinal,
+            confianza: Math.min(initial.confianza || 45, 45),
+            nivel_confianza: 'Baja',
             requiere_revision: true,
             requiere_revision_humana: 'SI',
             motivo_de_revision: motivoRevision,
@@ -589,7 +623,7 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
         const initialCat = initial.categoria_principal || initial.categoria || 'OTRAS';
         const initialSub = initial.subcategoria || 'CASOS ATÍPICOS';
         const evidenciaFinal =
-          initial.evidencia_textual || item.rec.descripcion_original.slice(0, 120);
+          initial.evidencia_textual || extractCoreEvidence(item.rec.descripcion_original);
         const motivoPermanencia =
           'Se conservó en OTRAS para validación manual del analista.';
         const motivoRevision =
@@ -613,6 +647,12 @@ ${JSON.stringify(formattedOtrasCases, null, 2)}
 
         results[item.originalIdx] = {
           ...initial,
+          producto: normalizeProductName(initial.producto || initial.producto_detectado || 'NO ESPECIFICADO'),
+          producto_detectado: normalizeProductName(initial.producto_detectado || initial.producto || 'NO ESPECIFICADO'),
+          evidencia_textual: evidenciaFinal,
+          evidencia_clasificacion: evidenciaFinal,
+          confianza: Math.min(initial.confianza || 45, 45),
+          nivel_confianza: 'Baja',
           requiere_revision: true,
           requiere_revision_humana: 'SI',
           motivo_de_revision: motivoRevision,
@@ -693,16 +733,37 @@ export async function analyzePQRSBatchWithMetrics(
   // 3. Pass 1 semantic classification via Gemini (unchanged prompt, rules & catalog)
   const activeCatalogSummary =
     catalogSummary && catalogSummary.trim() ? catalogSummary.trim() : getCatalogSummary();
-  const formattedCases = recordsToAnalyze.map(r => ({
-    expediente: String(r.numero_expediente),
-    DESC_DETALLADA: String(r.descripcion_original || ''),
-    SUBMOTIVO_CONTEXTO: String(r.submotivo_original || r.resumen_original || 'No provisto'),
-    NOMBRE_PRODUCTO_CONTEXTO: String(r.producto_original || 'No provisto')
-  }));
+  const formattedCases = recordsToAnalyze.map(r => {
+    const prep = preprocessCrmDescription(r.descripcion_original || '');
+    return {
+      expediente: String(r.numero_expediente),
+      DESC_DETALLADA: prep.cleanedText || String(r.descripcion_original || ''),
+      ...(prep.checkedProduct ? { PRODUCTO_MARCADO_PLANTILLA: prep.checkedProduct } : {}),
+      SUBMOTIVO_CONTEXTO: String(r.submotivo_original || r.resumen_original || 'No provisto'),
+      NOMBRE_PRODUCTO_CONTEXTO: normalizeProductName(
+        prep.checkedProduct || r.producto_original || 'No provisto'
+      )
+    };
+  });
 
   const prompt = `
 # MOTOR DE CLASIFICACIÓN INTELIGENTE PQRS – BANCO DE BOGOTÁ
 Clasifica cada expediente usando EXCLUSIVAMENTE el catálogo vigente (nombres exactos, mayúsculas, tildes y relación padre-hijo). No inventes, renombres ni combines categorías o subcategorías.
+
+### PROTOCOLO DE LECTURA OBLIGATORIA (EJECUTAR EN ORDEN ANTES DE CLASIFICAR)
+1. LIMPIEZA Y FILTRADO DE RUIDO CRM: ignora encabezados y metadatos ("Producto asociado a la radicación", "Nombre perfil social", "Seguidores", "Impacto", "Datos de contacto"), correos, teléfonos, direcciones, UUIDs y firmas de asesores (ej. //aflor19). Si el texto útil es vacío, dice literalmente "Descripción" o tiene < 20 caracteres útiles -> clasifica de inmediato como REVISIÓN HUMANA > INFORMACIÓN INSUFICIENTE, confianza < 50 (BAJO) y requiere_revision_humana: true.
+2. PLANTILLAS CON CASILLAS (SI / NO / PRODUCTOS): cuando aparezcan listas con paréntesis/corchetes (ej. "Tarjeta de Crédito ( X) Cta. Ahorros ( ) CDT ( )"), lee ÚNICAMENTE la opción marcada con "X" o "x". PROHIBIDO asignar producto o categoría por una casilla vacía "( )" o marcada en "NO (X)".
+3. SIN SUBCADENAS NI PALABRAS AISLADAS:
+   - Valida palabras completas y contexto ("autorizado", "autorización", "automático" NUNCA significan "CRÉDITO DE VEHÍCULO").
+   - FRAUDES: clasifica en FRAUDES > OPERACIÓN NO RECONOCIDA solo si el cliente afirma haber sufrido una operación, débito o producto NO autorizado o suplantado. NO clasifiques como fraude si: (a) "desconoce" se refiere a mora, cobro administrativo o respuesta previa; o (b) solicita desbloqueo tras confirmar que SÍ reconoció la operación.
+   - INTENCIÓN PRINCIPAL VS. ANTECEDENTE HISTÓRICO: si "migración" o "integración" aparece solo como contexto histórico mientras el cliente solicita extractos, certificados o pagos, clasifica por la solicitud concreta (ej. INFORMACIÓN Y DOCUMENTOS), NO en CONDICIONES DESPUÉS DE MIGRACIÓN.
+   - INCONFORMIDAD CON RESPUESTA PREVIA O ASESOR ("no está de acuerdo", "radicado anterior", "expediente SAC"): clasifica por el motivo de fondo si aparece entre paréntesis o contexto; si no hay motivo de fondo, clasifica en SERVICIO / ATENCIÓN (NUNCA en OTRAS > CASOS ATÍPICOS ni en CANALES DIGITALES).
+4. EVIDENCIA Y NORMALIZACIÓN DE PRODUCTO:
+   - evidencia_textual: extrae 1 a 2 oraciones textuales del núcleo de la solicitud del cliente (qué ocurrió + qué pide). NUNCA copies encabezados CRM, firmas ni los primeros 100 caracteres con ruido.
+   - producto_detectado: normaliza siempre al catálogo único: usa "CRÉDITO / CARTERA" (NUNCA "CRÉDITOS / CARTERA" como nombre de producto), "TARJETA DE CRÉDITO" para "TC" y "CUENTA DE AHORROS" para "CTA AHORROS".
+5. CALIBRACIÓN DE CONFIANZA Y REVISIÓN HUMANA:
+   - Marca confianza <= 45 (BAJO) y requiere_revision_humana: true cuando: (a) existan dos o más categorías en conflicto (ej. fraude + acuerdo de pago), (b) el texto solo diga "se adjunta derecho de petición" o remita a un anexo sin explicar el fondo, o (c) caiga en OTRAS > CASOS ATÍPICOS.
+   - Asigna confianza >= 85 (ALTO) ÚNICAMENTE cuando producto, hecho y solicitud coinciden sin contradicciones.
 
 ### MÉTODO OBLIGATORIO DE ANÁLISIS (EN ESTE ORDEN)
 PRODUCTO → HECHO O INCONVENIENTE → ACCIÓN QUE SOLICITA EL CLIENTE → CATEGORÍA Y SUBCATEGORÍA.
@@ -712,10 +773,10 @@ PRODUCTO → HECHO O INCONVENIENTE → ACCIÓN QUE SOLICITA EL CLIENTE → CATEG
 
 ### REGLAS PRIORITARIAS
 1. ADJUNTOS SIN CONTEXTO / TEXTO INSUFICIENTE:
-   Si el texto solo dice "Adjunto", "Se anexa", "Ver correo", "Remito soporte", "Según documento adjunto", es vacío, ruido o menciona un producto sin problema ni solicitud -> REVISIÓN HUMANA > INFORMACIÓN INSUFICIENTE, confianza < 50 y requiere_revision_humana: true. Nunca inventes hechos, productos ni valores.
+   Si el texto solo dice "Adjunto", "Se adjunta derecho de petición", "Se anexa", "Ver correo", "Remito soporte", "Según documento adjunto", es vacío, ruido o menciona un producto sin problema ni solicitud -> REVISIÓN HUMANA > INFORMACIÓN INSUFICIENTE, confianza <= 45 y requiere_revision_humana: true. Nunca inventes hechos, productos ni valores.
 2. FRAUDES VS. ACLARACIÓN:
    - Asigna FRAUDES (OPERACIÓN NO RECONOCIDA o SUPLANTACIÓN O ROBO) únicamente cuando el cliente manifiesta expresamente que NO realizó, NO reconoce o NO autorizó una compra, débito, transferencia o producto, o reporta robo/clonación/suplantación.
-   - NO asignes FRAUDES solo por expresiones como "no entiendo", "no conozco la procedencia" o "solicito aclaración" si no niega haber hecho o autorizado la operación.
+   - NO asignes FRAUDES solo por expresiones como "no entiendo", "no conozco la procedencia" o "solicito aclaración" si no niega haber hecho o autorizado la operación, ni cuando el titular confirmó que SÍ reconoció la operación y pide desbloqueo.
 3. TARJETA DE CRÉDITO (TC) VS. CRÉDITOS / CARTERA Y REVERSIÓN:
    - Distingue siempre TARJETA DE CRÉDITO (tarjeta, TC, TDC, Visa/Mastercard/Amex/Diners, plástico, cupo, avances, compras, pago mínimo) de CRÉDITOS / CARTERA (consumo, vivienda/hipotecario, vehículo, leasing, libranza, préstamos). "Crédito" por sí solo no implica cartera.
    - PROTECCIÓN TC: Un caso de tarjeta de crédito NUNCA va a CRÉDITOS / CARTERA (ni a REVERSIÓN), aunque mencione pagos, abonos, duplicados, reversión, devolución, intereses o saldos:
@@ -871,13 +932,25 @@ ${JSON.stringify(formattedCases, null, 2)}
       }
     }
 
-    const conf = typeof aiData?.confianza === 'number' ? Math.min(100, Math.max(0, aiData.confianza)) : 94;
+    const isStillOtras = normalized.categoria_principal === 'OTRAS';
+    const rawConf = typeof aiData?.confianza === 'number' ? Math.min(100, Math.max(0, aiData.confianza)) : 90;
+    const conf = isStillOtras ? Math.min(rawConf, 45) : rawConf;
     const reqRev =
+      isStillOtras ||
       normalized.categoria_principal === 'REVISIÓN HUMANA' ||
       conf < 70 ||
       Boolean(aiData?.requiere_revision_humana);
 
-    const isStillOtras = normalized.categoria_principal === 'OTRAS';
+    const normalizedProd = normalizeProductName(
+      aiData?.producto_detectado || rec.producto_original || 'NO ESPECIFICADO'
+    );
+    const coreEv = extractCoreEvidence(rec.descripcion_original);
+    const rawAiEvidence = String(aiData?.evidencia_textual || '').trim();
+    const aiEvidenceHasNoise =
+      /producto\s+asociado\s+a\s+la\s+radicaci[oó]n|nombre\s+perfil\s+social|datos\s+de\s+contacto|\b[0-9a-f]{8}-[0-9a-f]{4}-|\/\/[a-z0-9._-]{3,}/i.test(
+        rawAiEvidence
+      );
+    const cleanEvidence = (rawAiEvidence && !aiEvidenceHasNoise ? rawAiEvidence : '') || coreEv;
 
     const analysis = buildPQRSAnalysis(rec, {
       expediente: rec.numero_expediente,
@@ -885,25 +958,24 @@ ${JSON.stringify(formattedCases, null, 2)}
       subcategoria: normalized.subcategoria,
       resumen_requerimiento:
         aiData?.resumen_requerimiento ||
-        `${normalized.categoria_principal}: ${rec.descripcion_original.slice(0, 90)}`,
+        `${normalized.categoria_principal}: ${coreEv.slice(0, 90)}`,
       intencion_cliente: aiData?.intencion_cliente || `Gestión de ${normalized.subcategoria}`,
       confianza: conf,
       requiere_revision_humana: reqRev,
       motivo_de_revision: reqRev
-        ? 'Requiere validación humana por información insuficiente o baja confianza.'
+        ? isStillOtras
+          ? 'Caso clasificado en OTRAS / CASOS ATÍPICOS; requiere revisión humana.'
+          : 'Requiere validación humana por información insuficiente, ambigüedad o baja confianza.'
         : undefined,
-      producto_detectado: aiData?.producto_detectado || rec.producto_original || 'NO ESPECIFICADO',
+      producto_detectado: normalizedProd,
       problema_principal:
         aiData?.problema_principal || aiData?.resumen_requerimiento || 'Gestión operativa de producto',
       solicitud_cliente:
         aiData?.solicitud_cliente || aiData?.intencion_cliente || 'Atención de solicitud',
-      evidencia_textual: aiData?.evidencia_textual || rec.descripcion_original.slice(0, 100),
+      evidencia_textual: cleanEvidence,
       propuesta_respuesta: aiData?.propuesta_respuesta || undefined,
       motivo_permanencia_otras: isStillOtras
-        ? buildConcreteOtrasReason(
-            rec.descripcion_original,
-            aiData?.producto_detectado || rec.producto_original || 'NO ESPECIFICADO'
-          ).motivo
+        ? buildConcreteOtrasReason(rec.descripcion_original, normalizedProd).motivo
         : undefined,
       origen_clasificacion: isStillOtras ? 'CONFIRMADO_OTRAS' : 'CLASIFICACION_INICIAL',
       segunda_validacion_otras: isStillOtras

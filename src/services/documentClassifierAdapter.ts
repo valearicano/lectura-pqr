@@ -78,6 +78,15 @@ export function adaptApprovedDocumentToPQRSRecord(
     manualCorrectionsCount: doc.manualCorrections.length,
     manualCorrections: [...doc.manualCorrections],
     evidences: [...doc.evidences],
+    emailSubject: doc.emailMetadata?.subject,
+    attachmentsSummary: doc.attachments?.map(att => ({
+      fileName: att.fileName,
+      format: att.format,
+      size: att.size,
+      status: att.status,
+      role: att.role,
+      pageCount: att.pageCount
+    })),
     approvedAt: doc.updatedAt
   };
 

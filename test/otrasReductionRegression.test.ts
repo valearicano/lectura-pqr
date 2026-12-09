@@ -195,15 +195,16 @@ runTest('11. Múltiples solicitudes: doble cobro en restaurante con TC prevalece
   assert.strictEqual(res.producto_detectado, 'TARJETA DE CRÉDITO');
 });
 
-// 12. Caso genuinamente atípico permanece en OTRAS con descripción original completa como evidencia y sin inventar motivos
-runTest('12. Caso genuinamente atípico -> OTRAS con evidencia original completa, motivo concreto y sin forzar REVISIÓN HUMANA', () => {
+// 12. Caso genuinamente atípico permanece en OTRAS con evidencia fiel, motivo concreto y calibración BAJO + revisión humana (Regla 5)
+runTest('12. Caso genuinamente atípico -> OTRAS con evidencia original completa, motivo concreto y calibración BAJO + SI', () => {
   const fullDesc =
     'Quisiera que el banco evalúe un convenio cultural para patrocinar las olimpiadas escolares del municipio en noviembre y apoyar con logística comunitaria.';
   const rec = makeRecord('REG-12', fullDesc);
   const res = buildPQRSAnalysis(rec, classifyPQRDeterministic(rec));
   assert.strictEqual(res.categoria_principal, 'OTRAS');
   assert.strictEqual(res.subcategoria, 'CASOS ATÍPICOS');
-  assert.strictEqual(res.requiere_revision, false, 'OTRAS genuinamente atípico con texto claro no debe enviarse automáticamente a REVISIÓN HUMANA');
+  assert.strictEqual(res.nivel_confianza, 'Baja', 'Regla 5: OTRAS / CASOS ATÍPICOS debe marcar nivel de confianza BAJO');
+  assert.strictEqual(res.requiere_revision, true, 'Regla 5: OTRAS / CASOS ATÍPICOS debe marcar REQUIERE REVISIÓN = SI');
   assert.strictEqual(res.evidencia_textual, fullDesc, 'Debe conservar la descripción original completa como evidencia');
   assert.ok(res.motivo_permanencia_otras && res.motivo_permanencia_otras.includes('genuinamente atípico'));
   assert.ok(res.motivo_permanencia_otras!.includes('olimpiadas escolares') || res.motivo_permanencia_otras!.includes('patrocinar'));
@@ -211,15 +212,16 @@ runTest('12. Caso genuinamente atípico -> OTRAS con evidencia original completa
   assert.ok(!res.motivo_permanencia_otras!.includes('Solicitud particular'));
 });
 
-// 13. Diferenciación OTRAS: caso no interpretable con certeza vs. caso genuinamente atípico
+// 13. Diferenciación OTRAS: relato ambiguo/no interpretable marca baja confianza y revisión humana sin inventar motivos
 runTest('13. Diferenciación OTRAS: relato ambiguo/no interpretable marca baja confianza y revisión humana sin inventar motivos', () => {
   const vagueDesc =
-    'Solicito comedidamente que me colaboren revisando mi caso porque no estoy de acuerdo con lo que me dijeron por teléfono.';
+    'Solicito comedidamente que me colaboren revisando mi caso porque no sé qué pasó con eso.';
   const rec = makeRecord('REG-13-AMB', vagueDesc);
   const res = buildPQRSAnalysis(rec, classifyPQRDeterministic(rec));
   assert.strictEqual(res.categoria_principal, 'OTRAS');
   assert.strictEqual(res.subcategoria, 'CASOS ATÍPICOS');
   assert.ok(res.confianza < 70, `Confianza debe reflejar incertidumbre (< 70), recibido: ${res.confianza}`);
+  assert.strictEqual(res.nivel_confianza, 'Baja');
   assert.strictEqual(res.requiere_revision, true, 'Caso no interpretable debe quedar marcado para revisión humana');
   assert.strictEqual(res.evidencia_textual, vagueDesc, 'Debe conservar la descripción original completa como evidencia');
   assert.ok(res.motivo_permanencia_otras?.includes('no interpretable con certeza'));

@@ -71,7 +71,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
             1. Carga de documentos
           </h2>
           <p className="text-sm text-slate-600 mt-0.5">
-            Admite PDF (digital o escaneado), JPG, JPEG y PNG. Cada archivo se procesa de forma independiente.
+            Admite PDF (digital o escaneado), JPG, JPEG, PNG, DOCX y correos EML/MSG con lectura automática de adjuntos.
           </p>
         </div>
         {totalQueued > 0 && (
@@ -114,7 +114,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
           Arrastra y suelta documentos PQRS aquí
         </p>
         <p className="text-xs text-slate-500 mt-1">
-          Formatos permitidos: PDF, JPG, JPEG, PNG · Selección múltiple o carpeta completa
+          Formatos permitidos: PDF, JPG, JPEG, PNG, DOCX, EML, MSG · Selección múltiple o carpeta completa
         </p>
 
         <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
@@ -122,7 +122,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"
+            accept=".pdf,.jpg,.jpeg,.png,.docx,.eml,.msg,application/pdf,image/jpeg,image/png,application/vnd.openxmlformats-officedocument.wordprocessingml.document,message/rfc822,application/vnd.ms-outlook"
             className="hidden"
             onChange={(e) => {
               if (e.target.files) handleIncomingFiles(e.target.files);
@@ -188,7 +188,7 @@ export const DocumentUpload: React.FC<DocumentUploadProps> = ({
           <div>
             <p className="font-medium">
               Se omitieron {rejectedNames.length}{' '}
-              {rejectedNames.length === 1 ? 'archivo no compatible' : 'archivos no compatibles'} (solo PDF, JPG, JPEG o PNG):
+              {rejectedNames.length === 1 ? 'archivo no compatible' : 'archivos no compatibles'} (solo PDF, JPG, JPEG, PNG, DOCX, EML o MSG):
             </p>
             <p className="text-amber-800 mt-0.5 truncate max-w-2xl">
               {rejectedNames.slice(0, 5).join(', ')}

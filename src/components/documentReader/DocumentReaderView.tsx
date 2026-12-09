@@ -83,6 +83,17 @@ export const DocumentReaderView: React.FC<DocumentReaderViewProps> = ({
           // ignore
         }
       }
+      if (d.attachments) {
+        for (const att of d.attachments) {
+          if (att.previewUrl && typeof URL !== 'undefined') {
+            try {
+              URL.revokeObjectURL(att.previewUrl);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
     }
     setDocuments([]);
     setSelectedIds([]);
@@ -223,7 +234,7 @@ export const DocumentReaderView: React.FC<DocumentReaderViewProps> = ({
             Lector Documental
           </h1>
           <p className="text-sm text-slate-600 mt-1">
-            Extrae y organiza hechos, peticiones, productos y evidencias desde PDF o imágenes antes de clasificar con el motor oficial de IRIS.
+            Extrae y organiza hechos, peticiones, productos y evidencias desde PDF, imágenes, DOCX y correos EML/MSG con lectura automática de adjuntos antes de clasificar con el motor oficial de IRIS.
           </p>
         </div>
       </div>
