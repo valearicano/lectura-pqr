@@ -356,11 +356,12 @@ export function isSinContenidoParaClasificar(rawText: string): boolean {
       String(rawText)
     );
 
-  // Fold accents and tokenize meaningful words
+  // Fold accents and tokenize meaningful words (excluding grammatical "sin embargo" in local eval copy only)
   const folded = working
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\b(?:(?:pero|y)\s+)?sin[\s,;:\-]+embargo(?:\s+que)?\b/gi, ' ')
     .replace(/[^a-z0-9\s]/g, ' ');
 
   const tokens = folded

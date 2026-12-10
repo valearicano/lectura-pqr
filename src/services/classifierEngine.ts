@@ -483,14 +483,136 @@ export function isAttachmentWithoutContext(rawText: string): boolean {
     /\bsegun\s+(el\s+|la\s+)?(documento|archivo|correo|soporte|anexo|adjunto)/i.test(normalized);
 
   if (!hasAttachmentCue) return false;
-  if (SUBSTANTIVE_BANKING_PATTERN.test(normalized)) return false;
+  const normalizedWithoutSinEmbargo = stripGrammaticalSinEmbargoForEval(normalized);
+  if (SUBSTANTIVE_BANKING_PATTERN.test(normalizedWithoutSinEmbargo)) return false;
 
-  const tokens = normalized
+  const tokens = normalizedWithoutSinEmbargo
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
     .filter(t => t.length > 1 && !ATTACHMENT_FILLER_TOKENS.has(t));
 
   return tokens.length <= 1;
+}
+
+/**
+ * Strips grammatical adversative connectors containing "embargo" ("sin embargo",
+ * "sin embargo,", "sin embargo que", "y sin embargo", "pero sin embargo", even across
+ * multiple spaces, line breaks or punctuation) ONLY on a local evaluation copy.
+ * Never mutates the original text used for other rules or textual evidence.
+ */
+function stripGrammaticalSinEmbargoForEval(text: string): string {
+  const folded = String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!folded) return '';
+
+  return folded
+    .replace(/\b(?:(?:pero|y)\s+)?sin[\s,;:\-]+embargo(?:\s+que)?\b/gi, ' ')
+    .replace(/\b(?:no\s+obstante|a\s+pesar\s+de\s+lo\s+anterior)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Validates whether a text contains REAL contextual evidence of a financial or judicial
+ * embargo / desembargo measure (account/funds seizure, judicial order, lifting or release
+ * of seized resources).
+ *
+ * Strictly rejects:
+ * - Grammatical connectors ("sin embargo", "sin embargo,", "sin embargo que", "y sin embargo",
+ *   "pero sin embargo", "no obstante", "a pesar de lo anterior") without real embargo evidence.
+ * - Bare occurrences of "embargo", "retención", "bloqueo", or "juzgado" without embargo context.
+ * - Operational/security blocks or retentions (card block, user/channel block, security hold,
+ *   pending payment, pledged vehicle / prenda) without an actual embargo measure.
+ */
+export function isValidEmbargoContext(text: string): boolean {
+  const cleaned = stripGrammaticalSinEmbargoForEval(text);
+  if (!cleaned) return false;
+
+  // 1. Unambiguous desembargo terms
+  if (/\bdesembarg(?:o|os|ar|ado|ada|ados|adas|aron|uen|ue)\b/i.test(cleaned)) {
+    return true;
+  }
+
+  // 2. Explicit lifting / termination / cancellation / release / refund of an embargo measure
+  const hasExplicitReleaseOfEmbargo =
+    /\b(?:levantar|levantamiento|terminacion|terminar|cancelacion|cancelar|anulacion|anular|revocatoria|revocar|retirar|retiro|liberar|liberacion|desbloquear|desbloqueo|reintegro|reintegrar|devolucion|devolver)\s+(?:de\s+|del\s+|de\s+la\s+|de\s+los\s+|de\s+las\s+|el\s+|la\s+|los\s+|las\s+|un\s+|una\s+|por\s+)?(?:(?:medida\s+(?:cautelar\s+)?|orden\s+(?:judicial\s+)?)de\s+)?embarg(?:o|os|ado|ada|ados|adas)\b/i.test(
+      cleaned
+    ) ||
+    /\b(?:recursos|fondos|dineros?|saldos?|cuentas?|productos?)\s+(?:se\s+encuentran\s+|estan\s+|fueron\s+)?embargad[oa]s?\b/i.test(
+      cleaned
+    ) ||
+    /\b(?:liberar|liberacion|desbloqueo|desbloquear|reintegro|devolucion)\s+(?:de\s+)?(?:los\s+|las\s+|el\s+|la\s+|mis\s+|sus\s+)?(?:recursos|fondos|dineros?|saldos?|cuentas?|productos?)\s+(?:afectad[oa]s?\s+por|retenid[oa]s?\s+por|bloquead[oa]s?\s+por|inmovilizad[oa]s?\s+por|tras|despues\s+de|luego\s+de|por)\s+(?:un\s+|una\s+|el\s+|la\s+)?(?:embarg\w*|desembarg\w*|medida\s+cautelar)\b/i.test(
+      cleaned
+    );
+
+  if (hasExplicitReleaseOfEmbargo) {
+    return true;
+  }
+
+  // 3. Explicit qualified embargo / judicial seizure phrases
+  const hasExplicitQualifiedEmbargo =
+    /\bembarg(?:o|os)\s+(?:judicial|bancario|financiero|preventivo|ejecutivo|coactivo|cautelar|aplicado|aplicados|vigente|vigentes|activo|activos|registrado|ordenado|decretado|(?:sobre|de|a|en)\s+(?:la\s+|las\s+|el\s+|los\s+|mi\s+|mis\s+|su\s+|sus\s+)?(?:cuenta|cuentas|ahorros|corriente|nomina|salario|recursos|fondos|dinero|dineros|saldo|saldos|producto|productos|bienes|cdt))\b/i.test(
+      cleaned
+    ) ||
+    /\b(?:orden|oficio|auto|providencia|mandamiento|decreto|resolucion|medida(?:\s+cautelar)?|proceso|diligencia|notificacion|comunicacion|concepto)\s+(?:judicial\s+)?(?:de\s+|por\s+|sobre\s+)?(?:un\s+|una\s+|el\s+|la\s+)?embarg(?:o|os)\b/i.test(
+      cleaned
+    ) ||
+    /\b(?:aplicacion|aplicar|aplico|aplicaron|retencion|retenido|retenida|retenidos|retenidas|retuvieron|descuento|descontado|descontaron|debito|debitado|inmovilizacion|inmovilizado|inmovilizados|bloqueo|bloqueado|bloqueada|afectacion|afectado|congelamiento|congelado)\s+(?:de\s+)?(?:(?:los\s+|las\s+|el\s+|la\s+|mi\s+|mis\s+|su\s+|sus\s+)?(?:dinero|dineros|recursos|fondos|saldo|saldos|cuenta|cuentas|producto|productos|nomina)\s+)?(?:realizada\s+|efectuada\s+|aplicada\s+|generada\s+)?(?:por\s+(?:concepto\s+de\s+|orden\s+de\s+|motivo\s+de\s+)?|de\s+|del\s+|debido\s+a\s+(?:un\s+|una\s+)?|a\s+causa\s+de\s+(?:un\s+|una\s+)?)(?:un\s+|una\s+|el\s+|la\s+)?(?:orden\s+(?:judicial\s+)?de\s+|medida\s+(?:cautelar\s+)?de\s+)?embarg(?:o|os)\b/i.test(
+      cleaned
+    );
+
+  if (hasExplicitQualifiedEmbargo) {
+    return true;
+  }
+
+  // 4. Medida cautelar with banking/funds/judicial context (excluding prenda/pignorado)
+  const hasFinancialOrJudicialContext =
+    /\b(?:cuenta|cuentas|ahorros|corriente|recursos|fondos|dineros?|saldos?|nomina|salario|cdt|productos?\s+(?:bancarios?|financieros?)|banco|entidad\s+financiera|deposito)\b/i.test(
+      cleaned
+    ) ||
+    /\b(?:judicial|juzgado|juez|autoridad|oficio|orden|medida\s+cautelar|coactivo|dian|hacienda|secretaria|transito|movilidad|alcaldia|municipio|ejecutivo|mandamiento|providencia)\b/i.test(
+      cleaned
+    ) ||
+    /\b(?:retencion|retenid[oa]s?|retuvieron|bloqueo|bloquead[oa]s?|desbloqueo|desbloquear|inmoviliz\w*|congel\w*|descuento|descontad[oa]s?|descontaron|levantar|levantamiento|liberar|liberacion|terminacion|cancelacion|reintegro|aplicacion|aplicad[oa]s?|aplicaron)\b/i.test(
+      cleaned
+    );
+
+  if (/\bmedidas?\s+cautelares?\b/i.test(cleaned) && hasFinancialOrJudicialContext) {
+    return true;
+  }
+
+  // 5. General embargo/embargado mention ONLY when backed by real financial, judicial, or seizure/release context
+  // (never on bare word "embargo" alone)
+  const hasEmbargoLexeme = /\bembarg(?:o|os|ado|ada|ados|adas|aron|ar)\b/i.test(cleaned);
+  if (hasEmbargoLexeme && hasFinancialOrJudicialContext) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Determines whether a validated embargo context corresponds specifically to DESEMBARGO
+ * (lifting, release, unblocking, cancellation, termination, or refund after lifting).
+ */
+export function isDesembargoContext(text: string): boolean {
+  const cleaned = stripGrammaticalSinEmbargoForEval(text);
+  if (!cleaned) return false;
+
+  return (
+    /\bdesembarg(?:o|os|ar|ado|ada|ados|adas|aron|uen|ue)\b/i.test(cleaned) ||
+    /\b(?:levantar|levantamiento|terminacion|terminar|cancelacion|cancelar|anulacion|anular|revocatoria|revocar|retirar|retiro)\s+(?:de\s+|del\s+|de\s+la\s+|de\s+los\s+|de\s+las\s+|el\s+|la\s+|los\s+|las\s+|un\s+|una\s+)?(?:(?:medida\s+(?:cautelar\s+)?|orden\s+(?:judicial\s+)?)de\s+)?(?:embarg\w*|medida\s+cautelar)\b/i.test(
+      cleaned
+    ) ||
+    /\b(?:liberar|liberacion|se\s+liberen|liberen|desbloqueo|desbloquear|reintegro|reintegrar|devolucion)\s+(?:de\s+)?(?:los\s+|las\s+|el\s+|la\s+|mis\s+|sus\s+)?(?:recursos|fondos|dineros?|saldos?|cuentas?|productos?)\b/i.test(
+      cleaned
+    )
+  );
 }
 
 /**
@@ -2096,14 +2218,19 @@ export function normalizeCategoryName(raw: string): { categoria_principal: strin
     return { categoria_principal: 'SEGUROS', subcategoria: 'PÓLIZAS Y COBROS' };
   }
 
-  // 8. EMBARGOS (Financial only, ignoring conjunction "sin embargo")
-  if (clean.includes('EMBARGO') || clean.includes('DESEMBARGO')) {
-    if (clean.includes('SIN EMBARGO') && !clean.includes('DESEMBARGO') && !clean.includes('JUZGADO') && !clean.includes('MEDIDA CAUTELAR') && !clean.includes('LEVANTAMIENTO')) {
-      // "Sin embargo" false positive, skip to other categories
-    } else {
-      if (clean.includes('DESEMBARGO') || clean.includes('LEVANTAMIENTO')) return { categoria_principal: 'EMBARGOS', subcategoria: 'DESEMBARGO' };
-      return { categoria_principal: 'EMBARGOS', subcategoria: 'APLICACIÓN DE EMBARGO' };
+  // 8. EMBARGOS (Financial/judicial only, validating real context and ignoring grammatical "sin embargo")
+  const isCanonicalEmbargoLabel =
+    clean === 'EMBARGOS' ||
+    clean === 'EMBARGOS DE CUENTAS' ||
+    clean === 'EMBARGO' ||
+    clean === 'DESEMBARGO' ||
+    clean === 'APLICACION DE EMBARGO' ||
+    clean === 'EMBARGO JUDICIAL';
+  if (isCanonicalEmbargoLabel || isValidEmbargoContext(raw)) {
+    if (clean === 'DESEMBARGO' || isDesembargoContext(raw)) {
+      return { categoria_principal: 'EMBARGOS', subcategoria: 'DESEMBARGO' };
     }
+    return { categoria_principal: 'EMBARGOS', subcategoria: 'APLICACIÓN DE EMBARGO' };
   }
 
   // 9. ACTUALIZACIÓN DE DATOS
@@ -5172,7 +5299,7 @@ export function classifyPQRDeterministic(
       lower.includes('extracto') || lower.includes('cuota') || lower.includes('interes') || lower.includes('devolucion') ||
       lower.includes('diferid') || lower.includes('cancel') || lower.includes('activ') || lower.includes('bloque') ||
       lower.includes('reposic') || lower.includes('entrega') || lower.includes('milla') || lower.includes('punto') ||
-      lower.includes('embargo') || lower.includes('desembargo') || lower.includes('seguro') || lower.includes('no aparece') ||
+      isValidEmbargoContext(rawText) || lower.includes('seguro') || lower.includes('no aparece') ||
       lower.includes('pse') || lower.includes('cdt') || lower.includes('transferencia') || lower.includes('movimiento')
     ));
 
@@ -5238,8 +5365,6 @@ export function classifyPQRDeterministic(
   const cobranzaRes = detectHonorariosCobranza(fullContextText, record.submotivo_original || '', detectedProduct);
   const cdtRes = detectCDT(rawText, record.submotivo_original || record.resumen_original, crmPrep.checkedProduct || record.producto_original);
 
-  // Clean text from conjunction "sin embargo" so it never triggers false positive EMBARGOS
-  const textWithoutSinEmbargo = lower.replace(/\bsin embargo\b/gi, ' ');
   // Clean "tarjeta de credito" from matching generic loan "credito"
   const textWithoutTarjetaCredito = lower.replace(/tarjeta(s)?\s+(de\s+)?credito/g, ' ');
 
@@ -5854,22 +5979,15 @@ export function classifyPQRDeterministic(
   // PRIORIDAD 8: REGLAS ESPECÍFICAS DE TARJETAS, PAGOS, EMBARGOS Y OPERATIVAS
   // =========================================================================
 
-  // 8.1 EMBARGOS (Judiciales reales: embargo, desembargo, oficio judicial, juzgado)
-  // ¡NUNCA confundir "sin embargo" ni "pignorado" con un embargo financiero!
-  const isRealEmbargo =
-    textWithoutSinEmbargo.includes('desembargo') ||
-    textWithoutSinEmbargo.includes('levantar embargo') ||
-    textWithoutSinEmbargo.includes('levantamiento de embargo') ||
-    textWithoutSinEmbargo.includes('medida cautelar') ||
-    textWithoutSinEmbargo.includes('oficio judicial') ||
-    textWithoutSinEmbargo.includes('juzgado') ||
-    textWithoutSinEmbargo.includes('orden judicial') ||
-    textWithoutSinEmbargo.includes('cuenta embargada') ||
-    textWithoutSinEmbargo.includes('embargo judicial') ||
-    /\bembarg(o|os|ado|ada|aron)\b/.test(textWithoutSinEmbargo);
+  // 8.1 EMBARGOS (Medidas judiciales o financieras reales: embargo, desembargo, levantamiento)
+  // ¡NUNCA confundir el conector gramatical "sin embargo", bloqueos operativos/seguridad ni "pignorado" con embargo!
+  const embargoEvalText = [rawText, record.submotivo_original, record.resumen_original]
+    .filter(Boolean)
+    .join(' ');
+  const isRealEmbargo = isValidEmbargoContext(embargoEvalText);
 
   if (isRealEmbargo) {
-    const isDesembargo = textWithoutSinEmbargo.includes('desembargo') || textWithoutSinEmbargo.includes('levantar embargo') || textWithoutSinEmbargo.includes('levantamiento');
+    const isDesembargo = isDesembargoContext(embargoEvalText);
     const sub = isDesembargo ? 'DESEMBARGO' : 'APLICACIÓN DE EMBARGO';
     return {
       expediente,
@@ -6942,7 +7060,6 @@ export function classifyPQRDeterministic(
   // clasifica por la afectación real.
   // =========================================================================
   const p9 = normalizeForPriority9(rawText);
-  const p9WithoutSinEmbargo = p9.replace(/\bsin\s+embargo\b/g, ' ');
   const p9Product = detectedProduct;
   const p9CardProduct = p9Product !== 'NO ESPECIFICADO' ? p9Product : 'TARJETA DE CRÉDITO';
 
@@ -7226,11 +7343,9 @@ export function classifyPQRDeterministic(
     };
   }
 
-  // 9.15 "embargo", "desembargo", "oficio judicial" -> EMBARGOS (SOLO si aparecen esas palabras; "pignorado" NO es embargo)
-  if (
-    /\b(?:embargo|desembargo|oficio\s+judicial)\b/i.test(p9WithoutSinEmbargo)
-  ) {
-    const isDesemb = /\bdesembargo\b/i.test(p9WithoutSinEmbargo);
+  // 9.15 Embargo / desembargo contextual real (usa isValidEmbargoContext; nunca "sin embargo" ni "pignorado")
+  if (isValidEmbargoContext(embargoEvalText)) {
+    const isDesemb = isDesembargoContext(embargoEvalText);
     const sub = isDesemb ? 'DESEMBARGO' : 'APLICACIÓN DE EMBARGO';
     return {
       expediente,
@@ -7378,31 +7493,21 @@ export function validateClassificationConsistency(
   const lower = rawText.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const submotivoLower = String(record.submotivo_original || record.resumen_original || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   const prodLower = String(record.producto_original || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  const textWithoutSinEmbargo = lower.replace(/\bsin embargo\b/gi, ' ');
 
-  // 1. Contradiction: EMBARGOS triggered by "sin embargo" without any judicial terms
+  // 1. Contradiction: EMBARGOS triggered without real embargo context (e.g., grammatical "sin embargo" or operational block)
   if (activeResult.categoria_principal === 'EMBARGOS') {
-    const hasRealEmbargoTerms =
-      textWithoutSinEmbargo.includes('desembargo') ||
-      textWithoutSinEmbargo.includes('levantar embargo') ||
-      textWithoutSinEmbargo.includes('levantamiento de embargo') ||
-      textWithoutSinEmbargo.includes('medida cautelar') ||
-      textWithoutSinEmbargo.includes('juzgado') ||
-      textWithoutSinEmbargo.includes('orden judicial') ||
-      textWithoutSinEmbargo.includes('cuenta embargada') ||
-      textWithoutSinEmbargo.includes('embargo judicial') ||
-      /\bembarg(o|os|ado|ada|aron)\b/.test(textWithoutSinEmbargo);
+    const embargoValidationText = [rawText, record.submotivo_original, record.resumen_original]
+      .filter(Boolean)
+      .join(' ');
+    const hasRealEmbargoTerms = isValidEmbargoContext(embargoValidationText);
 
     if (!hasRealEmbargoTerms) {
-      // Re-run classification ignoring false embargo
-      const fallback = classifyPQRDeterministic({
-        ...record,
-        descripcion_original: textWithoutSinEmbargo
-      });
+      // Re-run deterministic classification preserving record.descripcion_original intact (never stripping words from evidence)
+      const fallback = classifyPQRDeterministic(record);
       return {
         ...fallback,
         existe_inconsistencia: 'SI',
-        motivo_inconsistencia: 'Se corrigió falso positivo: la frase "sin embargo" no corresponde a una medida judicial de embargo financiero.'
+        motivo_inconsistencia: 'Se corrigió falso positivo: no existe evidencia contextual de una medida real de embargo o desembargo financiero.'
       };
     }
   }
@@ -7923,7 +8028,7 @@ export function generatePropuestaRespuesta(
   const isEmbargo =
     catPrincipal === 'EMBARGOS' ||
     catPrincipal === 'EMBARGOS DE CUENTAS' ||
-    (lower.includes('embargo') && !lower.includes('sin embargo'));
+    isValidEmbargoContext(desc);
 
   if (isFraud || isEmbargo || inconsistencia) {
     return 'NO APLICA - REQUIERE VALIDACIÓN INTERNA.';

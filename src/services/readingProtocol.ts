@@ -771,10 +771,11 @@ export function extractCoreEvidence(rawText: string, preCleaned?: string): strin
 
   const scored = rawSentences.map((sentence, idx) => {
     const f = foldAccents(sentence);
+    const fForEvent = f.replace(/\b(?:(?:pero|y)\s+)?sin[\s,;:\-]+embargo(?:\s+que)?\b/gi, ' ');
     let score = 0;
     if (greetingRx.test(f) || closingRx.test(f)) score -= 6;
     if (actionRx.test(f)) score += 3;
-    if (coreBankingEventRx.test(f)) score += 4;
+    if (coreBankingEventRx.test(fForEvent)) score += 4;
     if (productOrAmountRx.test(f)) score += 1;
     if (sentence.length >= 25 && sentence.length <= 220) score += 1;
     if (sentence.length < 15) score -= 2;
